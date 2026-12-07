@@ -20,6 +20,7 @@ FINISH_ARGS = {
     "--socket=pulseaudio",
     "--device=dri",
     "--talk-name=org.kde.StatusNotifierWatcher",
+    "--filesystem=xdg-config/gtk-3.0:ro",
 }
 
 # The same permissions as they appear in the built application's metadata.
@@ -27,6 +28,7 @@ CONTEXT = {
     "shared": {"network", "ipc"},
     "sockets": {"wayland", "fallback-x11", "pulseaudio"},
     "devices": {"dri"},
+    "filesystems": {"xdg-config/gtk-3.0:ro"},
 }
 SESSION_BUS = {"org.kde.StatusNotifierWatcher": "talk"}
 

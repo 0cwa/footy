@@ -20,6 +20,9 @@ finish-args:
   - --device=dri
   # Tray icon registration (StatusNotifierItem).
   - --talk-name=org.kde.StatusNotifierWatcher
+  # GTK3 / WebKitGTK reads gtk-application-prefer-dark-theme from
+  # gtk-3.0/settings.ini so Footy follows the system dark theme.
+  - --filesystem=xdg-config/gtk-3.0:ro
   # Global shortcuts, automatic paste, file dialogs and autostart go through
   # XDG desktop portals, which need no permission here.
 

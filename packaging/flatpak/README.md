@@ -30,9 +30,10 @@ shown by `flatpak info --user --show-origin computer.footy.app` if it is not
 | `--device=dri` | GPU-accelerated rendering |
 | `--share=network` | Speech model downloads and optional post-processing |
 | `--talk-name=org.kde.StatusNotifierWatcher` | Tray icon |
+| `--filesystem=xdg-config/gtk-3.0:ro` | System dark-theme setting (`gtk-3.0/settings.ini`) |
 
-Footy has no access to your home directory, input devices or other applications'
-D-Bus services. Settings, models, history and recordings stay in
+Footy has no other access to your home directory, input devices or other
+applications' D-Bus services. Settings, models, history and recordings stay in
 `~/.var/app/computer.footy.app/`, separate from a native installation. Import
 audio files with the file picker, which grants access to the chosen file.
 
