@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Бърз и точен."
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Само английски. Транскрибира, докато говорите."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Оптимизиран за тайвански мандарин. Поддръжка на смесване на езици."
@@ -95,7 +99,9 @@
       "multiLanguage": "Многоезичен",
       "languageOnly": "Само {{language}}",
       "translation": "Може да превежда на английски",
-      "translate": "Превод на английски"
+      "translate": "Превод на английски",
+      "streaming": "Поточно",
+      "streamingDescription": "Транскрибира звука, докато говорите, при диктовка на живо"
     }
   },
   "settings": {

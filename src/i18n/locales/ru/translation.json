@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Быстрая и точная"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Только английский. Распознаёт, пока вы говорите."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Оптимизирована для тайваньского мандаринского. Поддержка переключения языков."
@@ -93,7 +97,9 @@
       "translation": "Может переводить на английский",
       "translate": "Перевод на английский",
       "singleLanguage": "Поддерживает только этот язык",
-      "languageOnly": "Только {{language}}"
+      "languageOnly": "Только {{language}}",
+      "streaming": "Потоковая",
+      "streamingDescription": "При живой диктовке распознаёт речь, пока вы говорите"
     },
     "cancel": "Отмена",
     "cancelDownload": "Отменить загрузку"

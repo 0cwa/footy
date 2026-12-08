@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "빠르고 정확함"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "영어 전용. 말하는 동안 받아씁니다."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "대만 만다린에 최적화. 코드 스위칭 지원."
@@ -95,7 +99,9 @@
       "multiLanguage": "다국어",
       "languageOnly": "{{language}} 전용",
       "translation": "영어로 번역 가능",
-      "translate": "영어로 번역"
+      "translate": "영어로 번역",
+      "streaming": "스트리밍",
+      "streamingDescription": "실시간 받아쓰기 중 말하는 대로 음성을 받아씁니다"
     }
   },
   "settings": {

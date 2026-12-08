@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Rychlý a přesný"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Pouze angličtina. Přepisuje, zatímco mluvíte."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Optimalizováno pro tchajwanskou mandarínštinu. Podpora přepínání jazyků."
@@ -93,7 +97,9 @@
       "translation": "Umí překládat do angličtiny",
       "translate": "Přeložit do angličtiny",
       "singleLanguage": "Podporuje pouze tento jazyk",
-      "languageOnly": "Pouze {{language}}"
+      "languageOnly": "Pouze {{language}}",
+      "streaming": "Streamování",
+      "streamingDescription": "Při živém diktování přepisuje zvuk, zatímco mluvíte"
     },
     "cancel": "Zrušit",
     "cancelDownload": "Zrušit stahování"

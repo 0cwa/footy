@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": ".سريع ودقيق"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "الإنجليزية فقط. ينسخ أثناء حديثك."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "محسّن للماندرين التايوانية. دعم التبديل بين اللغات."
@@ -95,7 +99,9 @@
       "multiLanguage": "متعدد اللغات",
       "languageOnly": "{{language}} فقط",
       "translation": "يدعم الترجمة",
-      "translate": "ترجمة"
+      "translate": "ترجمة",
+      "streaming": "بث مباشر",
+      "streamingDescription": "ينسخ الصوت أثناء حديثك خلال الإملاء المباشر"
     }
   },
   "settings": {

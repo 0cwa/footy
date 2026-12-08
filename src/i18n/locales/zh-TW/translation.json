@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "快速且準確"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "僅支援英語。邊說邊轉錄。"
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "針對臺灣華語最佳化。支援語碼轉換。"
@@ -95,7 +99,9 @@
       "multiLanguage": "多語言",
       "languageOnly": "僅 {{language}}",
       "translation": "可翻譯為英語",
-      "translate": "翻譯為英語"
+      "translate": "翻譯為英語",
+      "streaming": "串流",
+      "streamingDescription": "即時聽寫時邊說邊轉錄音訊"
     }
   },
   "settings": {

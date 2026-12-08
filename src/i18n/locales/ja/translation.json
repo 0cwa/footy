@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "高速で正確"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "英語のみ。話しながら文字起こしします。"
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "台湾華語に最適化。コードスイッチングに対応。"
@@ -93,7 +97,9 @@
       "translation": "英語への翻訳が可能",
       "translate": "英語に翻訳",
       "singleLanguage": "この言語のみ対応",
-      "languageOnly": "{{language}}のみ"
+      "languageOnly": "{{language}}のみ",
+      "streaming": "ストリーミング",
+      "streamingDescription": "ライブ音声入力中、話しながら文字起こしします"
     },
     "cancel": "キャンセル",
     "cancelDownload": "ダウンロードをキャンセル"
