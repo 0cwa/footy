@@ -2,6 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error};
+use crate::live_dictation::LiveDictationController;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::transcription::TranscriptionManager;
@@ -435,6 +436,11 @@ impl ShortcutAction for TranscribeAction {
         if recording_error.is_none() {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
+
+            if settings.live_dictation_enabled {
+                app.state::<LiveDictationController>()
+                    .start(app, &binding_id);
+            }
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
@@ -475,6 +481,11 @@ impl ShortcutAction for TranscribeAction {
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
+
+        // Prevent new live partials from starting. One already in flight still
+        // finishes before the final transcription can acquire the engine lock.
+        // `None` when this recording had no live dictation.
+        let live_session = app.state::<LiveDictationController>().stop();
 
         change_tray_icon(app, TrayIconState::Transcribing);
         show_transcribing_overlay(app);
@@ -588,6 +599,14 @@ impl ShortcutAction for TranscribeAction {
                             let processed =
                                 process_transcription_output(&ah, &transcription, post_process)
                                     .await;
+
+                            if let Some(session_id) = live_session {
+                                ah.state::<LiveDictationController>().emit_final(
+                                    &ah,
+                                    session_id,
+                                    &processed.final_text,
+                                );
+                            }
 
                             // Save to history if WAV was saved
                             if wav_saved {

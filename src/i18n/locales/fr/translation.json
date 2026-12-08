@@ -295,6 +295,14 @@
         "add": "Ajouter",
         "remove": "Supprimer {{word}}",
         "duplicate": "\"{{word}}\" existe déjà"
+      },
+      "liveDictation": {
+        "label": "Dictée en direct",
+        "description": "Affiche la transcription dans la fenêtre d'enregistrement pendant que vous parlez. La fenêtre s'affiche même si sa position est réglée sur Aucune."
+      },
+      "fillerRemoval": {
+        "label": "Supprimer les mots de remplissage",
+        "description": "Supprime les mots comme « euh » et les bégaiements sur cet appareil, sans post-traitement."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transcription...",
-    "processing": "Traitement..."
+    "processing": "Traitement...",
+    "listening": "Écoute en cours..."
   }
 }

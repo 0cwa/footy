@@ -295,6 +295,14 @@
         "add": "추가",
         "remove": "{{word}} 제거",
         "duplicate": "\"{{word}}\"이(가) 이미 존재합니다"
+      },
+      "liveDictation": {
+        "label": "실시간 받아쓰기",
+        "description": "말하는 동안 녹음 오버레이에 받아쓴 내용을 표시합니다. 오버레이 위치가 '없음'이어도 표시됩니다."
+      },
+      "fillerRemoval": {
+        "label": "군말 제거",
+        "description": "후처리 없이 이 기기에서 'hmm' 같은 군말과 말더듬을 제거합니다."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "텍스트로 변환 중...",
-    "processing": "처리 중..."
+    "processing": "처리 중...",
+    "listening": "듣는 중..."
   }
 }

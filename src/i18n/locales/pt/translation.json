@@ -295,6 +295,14 @@
         "add": "Adicionar",
         "remove": "Remover {{word}}",
         "duplicate": "\"{{word}}\" já existe"
+      },
+      "liveDictation": {
+        "label": "Ditado ao vivo",
+        "description": "Mostra a transcrição na sobreposição de gravação enquanto você fala. A sobreposição aparece mesmo que a posição seja Nenhuma."
+      },
+      "fillerRemoval": {
+        "label": "Remover vícios de linguagem",
+        "description": "Remove hesitações como “hmm” e gaguejos neste dispositivo, sem pós-processamento."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transcrevendo...",
-    "processing": "Processando..."
+    "processing": "Processando...",
+    "listening": "Ouvindo..."
   }
 }

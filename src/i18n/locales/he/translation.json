@@ -295,6 +295,14 @@
         "add": "הוסף",
         "remove": "הסר את {{word}}",
         "duplicate": "\"{{word}}\" כבר קיימת"
+      },
+      "liveDictation": {
+        "label": "הכתבה חיה",
+        "description": "הצגת התמלול בשכבת ההקלטה בזמן הדיבור. השכבה מוצגת גם אם המיקום שלה מוגדר כ„ללא”."
+      },
+      "fillerRemoval": {
+        "label": "הסרת מילות מילוי",
+        "description": "הסרת מילות מילוי כמו „אממ” וגמגומים במכשיר זה, ללא עיבוד לאחר מכן."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "מתמלל...",
-    "processing": "מעבד..."
+    "processing": "מעבד...",
+    "listening": "מקשיב..."
   }
 }

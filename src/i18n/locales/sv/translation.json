@@ -295,6 +295,14 @@
         "add": "Lägg till",
         "remove": "Ta bort {{word}}",
         "duplicate": "\"{{word}}\" finns redan"
+      },
+      "liveDictation": {
+        "label": "Direktdiktering",
+        "description": "Visar transkriptionen i inspelningsöverlägget medan du talar. Överlägget visas även om positionen är Ingen."
+      },
+      "fillerRemoval": {
+        "label": "Ta bort utfyllnadsord",
+        "description": "Tar bort utfyllnadsord som ”um” och stakningar på den här enheten, utan efterbearbetning."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transkriberar...",
-    "processing": "Bearbetar..."
+    "processing": "Bearbetar...",
+    "listening": "Lyssnar..."
   }
 }

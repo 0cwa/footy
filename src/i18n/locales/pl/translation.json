@@ -295,6 +295,14 @@
         "add": "Dodaj",
         "remove": "Usuń {{word}}",
         "duplicate": "\"{{word}}\" już istnieje"
+      },
+      "liveDictation": {
+        "label": "Dyktowanie na żywo",
+        "description": "Pokazuje transkrypcję w nakładce nagrywania, gdy mówisz. Nakładka jest widoczna nawet przy położeniu ustawionym na Brak."
+      },
+      "fillerRemoval": {
+        "label": "Usuwaj wtrącenia",
+        "description": "Usuwa wtrącenia, takie jak „hmm”, oraz zacięcia na tym urządzeniu, bez przetwarzania końcowego."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transkrypcja...",
-    "processing": "Przetwarzanie..."
+    "processing": "Przetwarzanie...",
+    "listening": "Słucham..."
   }
 }

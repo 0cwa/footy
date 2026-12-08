@@ -311,6 +311,22 @@ async changeAppendTrailingSpaceSetting(enabled: boolean) : Promise<Result<null, 
     else return { status: "error", error: e  as any };
 }
 },
+async changeLiveDictationEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_dictation_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeFillerRemovalEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_filler_removal_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeLazyStreamCloseSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_lazy_stream_close_setting", { enabled }) };
@@ -862,7 +878,15 @@ export type AppSettings = { bindings: Partial<{ [key in string]: ShortcutBinding
  * Flatpak on Wayland: paste through the RemoteDesktop/Clipboard portals.
  * Off until the user turns it on and grants access.
  */
-portal_paste_enabled?: boolean }
+portal_paste_enabled?: boolean;
+/**
+ * Show the transcript in the recording overlay while the user speaks.
+ */
+live_dictation_enabled?: boolean;
+/**
+ * Remove filler words locally; independent of LLM post-processing.
+ */
+filler_removal_enabled?: boolean }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AvailableAccelerators = { ort: string[] }

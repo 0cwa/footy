@@ -319,9 +319,64 @@ pub fn filter_transcription_output(
     filtered.trim().to_string()
 }
 
+/// Language used to pick default filler words: the spoken language when the
+/// user chose one, otherwise the app's UI language.
+pub fn filler_language<'a>(selected_language: &'a str, app_language: &'a str) -> &'a str {
+    if selected_language.is_empty() || selected_language == "auto" {
+        app_language
+    } else {
+        selected_language
+    }
+}
+
+/// Runs [`filter_transcription_output`] when filler removal is turned on;
+/// otherwise only trims the surrounding whitespace.
+pub fn apply_filler_removal(
+    text: &str,
+    enabled: bool,
+    lang: &str,
+    custom_filler_words: &Option<Vec<String>>,
+) -> String {
+    if enabled {
+        filter_transcription_output(text, lang, custom_filler_words)
+    } else {
+        text.trim().to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_filler_removal_toggle() {
+        let text = " so uhm I I I think ";
+        assert_eq!(apply_filler_removal(text, true, "en", &None), "so I think");
+        assert_eq!(
+            apply_filler_removal(text, false, "en", &None),
+            "so uhm I I I think"
+        );
+    }
+
+    #[test]
+    fn test_filler_removal_toggle_gates_custom_words() {
+        let custom = Some(vec!["okay".to_string()]);
+        assert_eq!(
+            apply_filler_removal("okay then", true, "en", &custom),
+            "then"
+        );
+        assert_eq!(
+            apply_filler_removal("okay then", false, "en", &custom),
+            "okay then"
+        );
+    }
+
+    #[test]
+    fn test_filler_language_resolution() {
+        assert_eq!(filler_language("de", "en"), "de");
+        assert_eq!(filler_language("auto", "fr"), "fr");
+        assert_eq!(filler_language("", "fr"), "fr");
+    }
 
     #[test]
     fn test_apply_custom_words_exact_match() {
