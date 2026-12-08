@@ -491,7 +491,7 @@ mod tests {
         handle_input_block, is_microphone_access_denied, is_no_input_device_error, run_consumer,
         AudioChunk, AudioRecorder, AudioSnapshot, Cmd,
     };
-    use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
+    use crate::audio_toolkit::vad::{SmoothedVad, VadFrame, VoiceActivityDetector};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -670,7 +670,9 @@ mod tests {
         let record = || {
             cmd_tx.send(Cmd::Start).unwrap();
             assert_eq!(snapshot(0), AudioSnapshot::default());
-            // Leading silence is not a pause.
+            // Leading silence adds no pause, each later run of speech adds one
+            // when silence follows it, however long, and the last run, with no
+            // silence after it, adds none.
             send(0.0, 2);
             send(0.5, 2);
             send(0.0, 3);
@@ -694,13 +696,58 @@ mod tests {
         assert_eq!(stop().len(), 4 * FRAME);
         assert_eq!(snapshot(0), AudioSnapshot::default());
 
-        // A new recording starts without the previous pauses or speech state,
-        // even if the one before it was never stopped.
+        // A new recording starts without the previous samples and pauses, even
+        // if the one before it was never stopped.
         record();
         record();
         assert_eq!(snapshot(0).pause_offsets, vec![2 * FRAME, 3 * FRAME]);
 
         stop();
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn smoothed_vad_marks_a_pause_only_after_its_hangover() {
+        const FRAME: usize = 480;
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        // No prefill, two frames of hangover, speech from the first voiced frame.
+        let vad: Box<dyn VoiceActivityDetector> =
+            Box::new(SmoothedVad::new(Box::new(AmplitudeVad), 0, 2, 1));
+        let worker = std::thread::spawn(move || {
+            let vad = Some(Arc::new(Mutex::new(vad)));
+            run_consumer(16_000, vad, sample_rx, cmd_rx, None, stop_flag)
+        });
+        let snapshot = || {
+            let (reply, reply_rx) = mpsc::channel();
+            cmd_tx
+                .send(Cmd::Snapshot {
+                    from_sample: 0,
+                    reply,
+                })
+                .unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+
+        cmd_tx.send(Cmd::Start).unwrap();
+        assert_eq!(snapshot(), AudioSnapshot::default());
+        // The one silent frame is bridged, the four are not.
+        for (level, frames) in [(0.5, 2), (0.0, 1), (0.5, 1), (0.0, 4), (0.5, 1)] {
+            sample_tx
+                .send(AudioChunk::Samples(vec![level; frames * FRAME]))
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while snapshot().total_samples < 7 * FRAME && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let recorded = snapshot();
+        assert_eq!(recorded.total_samples, 7 * FRAME);
+        assert_eq!(recorded.pause_offsets, vec![6 * FRAME]);
+
         cmd_tx.send(Cmd::Shutdown).unwrap();
         worker.join().unwrap();
     }

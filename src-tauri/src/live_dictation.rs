@@ -61,6 +61,9 @@ pub struct LiveDictationState {
     committed_sample_offset: usize,
     /// Whether that audio repeats the end of the committed audio.
     committed_with_overlap: bool,
+    /// An overlapping cut was committed without the two transcripts agreeing
+    /// on the repeated words, so `committed_text` may be garbled there.
+    overlap_merge_uncertain: bool,
     last_transcribed_samples: usize,
     last_tentative_text: String,
     /// Recording length at the previous update, to notice that it stopped
@@ -135,10 +138,10 @@ impl LiveDictationState {
         self.last_transcribed_samples = total_samples;
         self.last_tentative_text = tentative;
 
-        let (committed, tentative) = self.merge(&self.last_tentative_text);
+        let merged = self.merge(&self.last_tentative_text);
         Ok(Some(LiveText {
-            committed,
-            tentative,
+            committed: merged.kept,
+            tentative: merged.added,
         }))
     }
 
@@ -171,8 +174,9 @@ impl LiveDictationState {
     /// Add the transcript of the audio up to `end`. The audio not yet committed
     /// now starts at `next_offset`.
     fn commit(&mut self, text: &str, end: usize, next_offset: usize, with_overlap: bool) {
-        let (kept, added) = self.merge(text);
-        self.committed_text = join_words(&kept, &added);
+        let merged = self.merge(text);
+        self.overlap_merge_uncertain |= merged.uncertain;
+        self.committed_text = merged.text();
         self.committed_sample_offset = next_offset;
         self.committed_with_overlap = with_overlap;
         self.last_transcribed_samples = end;
@@ -181,18 +185,23 @@ impl LiveDictationState {
 
     /// The committed text and what `next`, the transcript of the audio after
     /// it, adds to it.
-    fn merge(&self, next: &str) -> (String, String) {
+    fn merge(&self, next: &str) -> Merged {
         if self.committed_with_overlap {
             split_overlap(&self.committed_text, next)
         } else {
-            (self.committed_text.clone(), next.trim().to_string())
+            Merged {
+                kept: self.committed_text.clone(),
+                added: next.trim().to_string(),
+                uncertain: false,
+            }
         }
     }
 }
 
 /// The transcript of a finished recording, reusing what live dictation already
 /// transcribed. `final_samples` holds the `raw_sample_count` recorded samples,
-/// plus any padding.
+/// plus any padding. The whole recording is transcribed instead if the pieces
+/// cannot be joined reliably.
 pub fn finalize_transcript<F>(
     state: &LiveDictationState,
     final_samples: Vec<f32>,
@@ -202,32 +211,46 @@ pub fn finalize_transcript<F>(
 where
     F: FnMut(Vec<f32>) -> anyhow::Result<String>,
 {
+    if state.overlap_merge_uncertain {
+        warn!("An overlapping cut could not be matched, transcribing in full");
+        return transcribe(final_samples);
+    }
+
     let has_text = !state.committed_text.is_empty() || !state.last_tentative_text.is_empty();
     if raw_sample_count > 0 && state.last_transcribed_samples == raw_sample_count && has_text {
+        let merged = state.merge(&state.last_tentative_text);
+        if merged.uncertain {
+            warn!("The last partial could not be matched, transcribing in full");
+            return transcribe(final_samples);
+        }
         info!("Live dictation already covers the recording");
-        let (committed, tentative) = state.merge(&state.last_tentative_text);
-        return Ok(join_words(&committed, &tentative));
+        return Ok(merged.text());
     }
 
     let offset = state.committed_sample_offset;
-    if offset > 0 && offset <= raw_sample_count {
+    if offset > 0 {
         if offset == raw_sample_count {
             info!("Live dictation already committed the whole recording");
             return Ok(state.committed_text.clone());
         }
 
-        let mut tail = final_samples[offset..raw_sample_count].to_vec();
-        info!(
-            "Transcribing the last {} of {raw_sample_count} samples",
-            tail.len()
-        );
-        pad_short_audio(&mut tail);
-        match transcribe(tail) {
-            Ok(text) => {
-                let (committed, added) = state.merge(&text);
-                return Ok(join_words(&committed, &added));
+        if let Some(tail) = final_samples.get(offset..raw_sample_count) {
+            let mut tail = tail.to_vec();
+            info!(
+                "Transcribing the last {} of {raw_sample_count} samples",
+                tail.len()
+            );
+            pad_short_audio(&mut tail);
+            match transcribe(tail) {
+                Ok(text) => {
+                    let merged = state.merge(&text);
+                    if !merged.uncertain {
+                        return Ok(merged.text());
+                    }
+                    warn!("The tail could not be matched, transcribing in full");
+                }
+                Err(error) => warn!("Failed to transcribe the tail, retrying in full: {error}"),
             }
-            Err(error) => warn!("Failed to transcribe the tail, retrying in full: {error}"),
         }
     }
 
@@ -250,14 +273,31 @@ fn commit_boundary(window: &[f32]) -> usize {
         .map_or(COMMIT_SAMPLES, |start| start + BOUNDARY_FRAME_SAMPLES / 2)
 }
 
+/// Committed text joined to the transcript of the audio after it.
+#[derive(Debug, PartialEq)]
+struct Merged {
+    /// The committed text to keep.
+    kept: String,
+    /// What the newer transcript adds to it.
+    added: String,
+    /// The audio overlapped and both transcripts have words, but none of them
+    /// line up.
+    uncertain: bool,
+}
+
+impl Merged {
+    fn text(&self) -> String {
+        join_words(&self.kept, &self.added)
+    }
+}
+
 /// Remove the words that `next` repeats from the end of `committed` because
-/// their audio overlapped. Returns the committed text to keep and the new part
-/// of `next`.
+/// their audio overlapped.
 ///
 /// A word cut in half at the boundary can be misheard, so up to two trailing
 /// committed words and one leading new word may be dropped, but only when at
 /// least two words line up.
-fn split_overlap(committed: &str, next: &str) -> (String, String) {
+fn split_overlap(committed: &str, next: &str) -> Merged {
     const MAX_OVERLAP_WORDS: usize = 12;
 
     let old: Vec<&str> = committed.split_whitespace().collect();
@@ -281,12 +321,20 @@ fn split_overlap(committed: &str, next: &str) -> (String, String) {
                 .map(key)
                 .eq(new[skipped..skipped + length].iter().map(key))
             {
-                return (old[..end].join(" "), new[skipped + length..].join(" "));
+                return Merged {
+                    kept: old[..end].join(" "),
+                    added: new[skipped + length..].join(" "),
+                    uncertain: false,
+                };
             }
         }
     }
 
-    (committed.to_string(), next.trim().to_string())
+    Merged {
+        kept: committed.to_string(),
+        added: next.trim().to_string(),
+        uncertain: !old.is_empty() && !new.is_empty(),
+    }
 }
 
 fn join_words(first: &str, second: &str) -> String {
@@ -783,6 +831,65 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_recording_is_transcribed_when_an_overlap_does_not_match() {
+        let audio = numbered_audio(21);
+        // Every piece of audio is heard as different words.
+        let disagreeing = |recorded_samples: usize| {
+            let mut state = LiveDictationState::default();
+            let snapshot = recorded(&state, &audio[..recorded_samples], &[]);
+            let mut calls = 0;
+            state
+                .advance(&snapshot, |_| {
+                    calls += 1;
+                    Ok(Some(format!("a{calls} b{calls}")))
+                })
+                .unwrap();
+            assert!(state.committed_with_overlap);
+            state
+        };
+        let finish = |state: &LiveDictationState, samples: usize| {
+            let mut lengths = Vec::new();
+            let text = finalize_transcript(state, audio[..samples].to_vec(), samples, |audio| {
+                lengths.push(audio.len());
+                Ok(words_in(&audio))
+            })
+            .unwrap();
+            assert_eq!(text, numbered_words(samples / SECOND));
+            lengths
+        };
+
+        // One cut: only the text after it disagrees with the committed text.
+        let state = disagreeing(10 * SECOND);
+        assert!(!state.overlap_merge_uncertain);
+        let tail = 11 * SECOND - state.committed_sample_offset();
+        assert_eq!(finish(&state, 11 * SECOND), [tail, 11 * SECOND]);
+        // The last partial covers the recording but does not match either.
+        assert_eq!(finish(&state, 10 * SECOND), [10 * SECOND]);
+
+        // Two cuts that disagree with each other, so the tail is not tried.
+        let state = disagreeing(20 * SECOND);
+        assert!(state.overlap_merge_uncertain);
+        assert_eq!(finish(&state, 21 * SECOND), [21 * SECOND]);
+    }
+
+    #[test]
+    fn the_whole_recording_is_transcribed_when_it_is_shorter_than_expected() {
+        let audio = numbered_audio(6);
+        let mut state = LiveDictationState::default();
+        advance_with_pauses(&mut state, &audio, &[4 * SECOND]);
+
+        // Shorter than what was committed.
+        let (text, calls) = finalize(&state, &audio[..3 * SECOND]);
+        assert_eq!(text, numbered_words(3));
+        assert_eq!(calls, [audio[..3 * SECOND].to_vec()]);
+
+        // Fewer samples than the recorder claims.
+        let short = audio[..5 * SECOND].to_vec();
+        let text = finalize_transcript(&state, short, 7 * SECOND, |audio| Ok(words_in(&audio)));
+        assert_eq!(text.unwrap(), numbered_words(5));
+    }
+
+    #[test]
     fn the_whole_recording_is_transcribed_when_nothing_was_committed() {
         let audio = numbered_audio(3);
         let mut state = LiveDictationState::default();
@@ -833,7 +940,11 @@ mod tests {
     #[test]
     fn overlap_merging_handles_punctuation_and_words_cut_at_the_boundary() {
         let split = |committed, next| split_overlap(committed, next);
-        let parts = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let parts = |kept: &str, added: &str| Merged {
+            kept: kept.to_string(),
+            added: added.to_string(),
+            uncertain: false,
+        };
 
         assert_eq!(
             split("We went to the store.", "The store, and then home"),
@@ -851,9 +962,14 @@ mod tests {
         );
         assert_eq!(
             split("one two", "three four"),
-            parts("one two", "three four")
+            Merged {
+                uncertain: true,
+                ..parts("one two", "three four")
+            }
         );
+        // With one side empty there is nothing to match.
         assert_eq!(split("", "hello"), parts("", "hello"));
+        assert_eq!(split("hello", ""), parts("hello", ""));
     }
 
     #[test]
