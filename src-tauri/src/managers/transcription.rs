@@ -148,7 +148,7 @@ impl Drop for StreamingLease<'_> {
         };
         if thread::panicking() {
             self.manager
-                .discard_panicked_engine(self.generation, "panic while streaming");
+                .discard_panicked_engine(self.generation, "Panic during live streaming");
         } else {
             self.manager
                 .lock_engine()
@@ -687,11 +687,8 @@ impl TranscriptionManager {
     }
 
     /// Forget an engine that panicked, unless it was already replaced.
-    fn discard_panicked_engine(&self, generation: u64, panic_msg: &str) {
-        error!(
-            "Transcription engine panicked: {}. Model has been unloaded.",
-            panic_msg
-        );
+    fn discard_panicked_engine(&self, generation: u64, reason: &str) {
+        error!("{reason}. Model has been unloaded.");
         if !self.lock_engine().discard(generation) {
             return;
         }
@@ -710,7 +707,7 @@ impl TranscriptionManager {
                 event_type: "unloaded".to_string(),
                 model_id: None,
                 model_name: None,
-                error: Some(format!("Engine panicked: {}", panic_msg)),
+                error: Some(reason.to_string()),
             },
         );
     }
@@ -767,7 +764,10 @@ impl TranscriptionManager {
                 } else {
                     "unknown panic".to_string()
                 };
-                self.discard_panicked_engine(generation, &panic_msg);
+                self.discard_panicked_engine(
+                    generation,
+                    &format!("Transcription engine panicked: {panic_msg}"),
+                );
 
                 Err(anyhow::anyhow!(
                     "Transcription engine panicked: {}. The model has been unloaded and will reload on next attempt.",

@@ -67,7 +67,9 @@ modules:
         BUN_INSTALL_CACHE_DIR: /run/build/footy/.bun-cache
         XDG_CACHE_HOME: /run/build/footy/.cache
         # transcribe.cpp would otherwise tune itself to the build machine's CPU.
-        TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF"
+        # Name the x86-64-v3 instruction sets: flatpak-builder sets
+        # SOURCE_DATE_EPOCH, which makes ggml default them all to off.
+        TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_BMI2=ON"
     build-commands:
       - PATH="$PWD/.bun:$PATH" bun install --frozen-lockfile --ignore-scripts
       - PATH="$PWD/.bun:$PATH" bun run build

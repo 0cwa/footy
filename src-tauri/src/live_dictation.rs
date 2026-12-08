@@ -417,12 +417,12 @@ fn split_at_word_boundary(mut committed: String, mut tentative: String) -> (Stri
 ///
 /// Returns the final text, or `None` if there is none: the recording was
 /// abandoned, the model was not ready before it stopped, or streaming failed.
-fn stream_worker<E: StreamingEngine>(
+fn stream_worker<E: StreamingEngine, C: Fn(&str) -> String>(
     finish: &mpsc::Receiver<Vec<f32>>,
     interval: Duration,
     mut acquire: impl FnMut() -> Option<E>,
     snapshot: impl Fn(usize) -> Option<AudioSnapshot>,
-    clean: impl Fn(&str) -> String,
+    cleaner: impl Fn() -> C,
     publish: impl Fn(LiveText),
 ) -> Option<String> {
     // The model may still be loading. Audio recorded meanwhile is kept by the
@@ -458,6 +458,7 @@ fn stream_worker<E: StreamingEngine>(
                 fed_samples = recorded.total_samples;
 
                 let (committed, tentative) = split_at_word_boundary(committed, tentative);
+                let clean = cleaner();
                 let text = LiveText {
                     committed: clean(&committed),
                     tentative: clean(&tentative),
@@ -476,7 +477,7 @@ fn stream_worker<E: StreamingEngine>(
                 };
                 return fed
                     .and_then(|()| stream.finalize())
-                    .map(|text| clean(&text))
+                    .map(|text| cleaner()(&text))
                     .map_err(|error| warn!("Failed to finish streaming: {error}"))
                     .ok();
             }
@@ -612,7 +613,10 @@ impl LiveDictationController {
                         STREAM_INTERVAL,
                         || transcriptions.try_lease_streaming_session(),
                         |from_sample| recordings.snapshot_samples(&binding_id, from_sample),
-                        |text| clean_transcript(text, &get_settings(&app)),
+                        || {
+                            let settings = get_settings(&app);
+                            move |text: &str| clean_transcript(text, &settings)
+                        },
                         publish,
                     )
                 },
@@ -1347,12 +1351,19 @@ mod tests {
         returned: bool,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        BeginError,
+        FeedError,
+        FeedPanic,
+    }
+
     /// A streaming engine that always hears `committed` and `tentative`.
     struct FakeEngine {
         log: Arc<Mutex<FakeLog>>,
         committed: &'static str,
         tentative: &'static str,
-        fail: bool,
+        fault: Option<Fault>,
     }
 
     impl FakeEngine {
@@ -1361,7 +1372,7 @@ mod tests {
                 log: Arc::clone(log),
                 committed: "um hello ",
                 tentative: "uh there",
-                fail: false,
+                fault: None,
             }
         }
     }
@@ -1376,13 +1387,15 @@ mod tests {
         type Stream<'a> = &'a mut FakeEngine;
 
         fn begin_stream(&mut self) -> anyhow::Result<&mut FakeEngine> {
+            anyhow::ensure!(self.fault != Some(Fault::BeginError), "begin failed");
             Ok(self)
         }
     }
 
     impl StreamingTranscriber for &mut FakeEngine {
         fn feed(&mut self, samples: &[f32]) -> anyhow::Result<(String, String)> {
-            anyhow::ensure!(!self.fail, "feed failed");
+            assert!(self.fault != Some(Fault::FeedPanic), "feed panicked");
+            anyhow::ensure!(self.fault != Some(Fault::FeedError), "feed failed");
             self.log.lock().unwrap().feeds.push(samples.to_vec());
             Ok((self.committed.to_string(), self.tentative.to_string()))
         }
@@ -1428,7 +1441,7 @@ mod tests {
                     None
                 }
             },
-            clean,
+            || |text: &str| clean(text),
             |text| published.borrow_mut().push(text),
         );
         (text, published.into_inner())
@@ -1517,7 +1530,7 @@ mod tests {
         controller: &LiveDictationController,
         log: &Arc<Mutex<FakeLog>>,
         ready: bool,
-        fail: bool,
+        fault: Option<Fault>,
     ) -> mpsc::Receiver<LiveTranscriptPayload> {
         let (publish, published) = mpsc::channel();
         let log = Arc::clone(log);
@@ -1529,12 +1542,12 @@ mod tests {
                     || {
                         ready.then(|| {
                             let mut engine = FakeEngine::new(&log);
-                            engine.fail = fail;
+                            engine.fault = fault;
                             engine
                         })
                     },
                     |from| Some(snapshot_of(100, from)),
-                    str::to_string,
+                    || str::to_string,
                     publish,
                 )
             },
@@ -1549,7 +1562,7 @@ mod tests {
     fn a_streamed_recording_finishes_with_only_the_audio_not_yet_fed() {
         let controller = LiveDictationController::default();
         let log = Arc::default();
-        let published = start_streaming_session(&controller, &log, true, false);
+        let published = start_streaming_session(&controller, &log, true, None);
         let partial = published.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!partial.is_final);
 
@@ -1569,7 +1582,7 @@ mod tests {
     fn cancelling_a_stream_abandons_it_without_finalizing() {
         let controller = LiveDictationController::default();
         let log: Arc<Mutex<FakeLog>> = Arc::default();
-        let published = start_streaming_session(&controller, &log, true, false);
+        let published = start_streaming_session(&controller, &log, true, None);
         published.recv_timeout(Duration::from_secs(2)).unwrap();
 
         controller.cancel();
@@ -1583,23 +1596,41 @@ mod tests {
         assert!(!log.finalized && log.returned);
     }
 
+    /// Stop a streaming session that cannot deliver a transcript and check that
+    /// the whole recording is transcribed instead.
+    fn assert_transcribed_in_full(ready: bool, fault: Option<Fault>) {
+        let controller = LiveDictationController::default();
+        let log = Arc::default();
+        let _published = start_streaming_session(&controller, &log, ready, fault);
+
+        let session = controller.stop().unwrap();
+        let text = session.final_transcript(ramp(160), 160, |audio| {
+            assert_eq!(audio, ramp(160));
+            Ok("batch".to_string())
+        });
+
+        assert_eq!(text.unwrap(), "batch");
+        let log = log.lock().unwrap();
+        assert!(!log.finalized);
+        // An engine that was taken is given back, even after a failure.
+        assert_eq!(log.returned, ready);
+    }
+
     #[test]
     fn a_recording_that_could_not_be_streamed_is_transcribed_in_full() {
         // The model never became ready, and the stream failed.
-        for (ready, fail) in [(false, false), (true, true)] {
-            let controller = LiveDictationController::default();
-            let log = Arc::default();
-            let _published = start_streaming_session(&controller, &log, ready, fail);
+        assert_transcribed_in_full(false, None);
+        assert_transcribed_in_full(true, Some(Fault::FeedError));
+    }
 
-            let session = controller.stop().unwrap();
-            let text = session.final_transcript(ramp(160), 160, |audio| {
-                assert_eq!(audio, ramp(160));
-                Ok("batch".to_string())
-            });
+    #[test]
+    fn a_recording_is_transcribed_in_full_when_the_stream_cannot_start() {
+        assert_transcribed_in_full(true, Some(Fault::BeginError));
+    }
 
-            assert_eq!(text.unwrap(), "batch");
-            assert!(!log.lock().unwrap().finalized);
-        }
+    #[test]
+    fn a_recording_is_transcribed_in_full_when_streaming_panics() {
+        assert_transcribed_in_full(true, Some(Fault::FeedPanic));
     }
 
     #[test]
