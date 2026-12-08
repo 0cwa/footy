@@ -66,6 +66,8 @@ modules:
         CARGO_TARGET_DIR: /run/build/footy/.cargo-target
         BUN_INSTALL_CACHE_DIR: /run/build/footy/.bun-cache
         XDG_CACHE_HOME: /run/build/footy/.cache
+        # transcribe.cpp would otherwise tune itself to the build machine's CPU.
+        TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF"
     build-commands:
       - PATH="$PWD/.bun:$PATH" bun install --frozen-lockfile --ignore-scripts
       - PATH="$PWD/.bun:$PATH" bun run build

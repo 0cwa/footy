@@ -4,10 +4,14 @@
 //! Audio is committed at speech pauses (or, in nonstop speech, cut with a small
 //! overlap). On stop the pasted result reuses that work: only audio the
 //! partials have not covered is transcribed.
+//!
+//! A streaming model needs none of that: it is fed each new piece of audio
+//! once, and on stop only has to take the rest.
 
 use crate::audio_toolkit::AudioSnapshot;
 use crate::managers::audio::{pad_short_audio, AudioRecordingManager};
-use crate::managers::transcription::TranscriptionManager;
+use crate::managers::transcription::{clean_transcript, StreamingLease, TranscriptionManager};
+use crate::settings::get_settings;
 use log::{info, warn};
 use serde::Serialize;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
+use transcribe_cpp::{RunOptions, Stream, StreamOptions};
 
 const SAMPLE_RATE: usize = 16_000;
 /// Do not transcribe until half a second has been captured.
@@ -34,6 +39,8 @@ const BOUNDARY_FRAME_SAMPLES: usize = SAMPLE_RATE * 30 / 1000;
 /// Audio transcribed on both sides of a boundary so no word is lost there.
 const OVERLAP_SAMPLES: usize = SAMPLE_RATE;
 const TICK_INTERVAL: Duration = Duration::from_millis(650);
+/// How often a streaming model is given the newly recorded audio.
+const STREAM_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +51,7 @@ pub struct LiveTranscriptPayload {
     pub is_final: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveText {
     pub committed: String,
     pub tentative: String,
@@ -345,27 +352,203 @@ fn join_words(first: &str, second: &str) -> String {
     }
 }
 
+/// A transcription that takes audio as it is recorded.
+pub trait StreamingTranscriber {
+    /// Add newly recorded audio and return the committed and tentative text of
+    /// everything so far.
+    fn feed(&mut self, samples: &[f32]) -> anyhow::Result<(String, String)>;
+    /// End the audio and return the whole transcript.
+    fn finalize(self) -> anyhow::Result<String>;
+}
+
+/// A loaded model that can start a [`StreamingTranscriber`]. Dropping the
+/// transcriber without finalizing it abandons the audio.
+pub trait StreamingEngine {
+    type Stream<'a>: StreamingTranscriber
+    where
+        Self: 'a;
+
+    fn begin_stream(&mut self) -> anyhow::Result<Self::Stream<'_>>;
+}
+
+impl StreamingTranscriber for Stream<'_> {
+    fn feed(&mut self, samples: &[f32]) -> anyhow::Result<(String, String)> {
+        Stream::feed(self, samples)?;
+        let text = self.text();
+        Ok((text.committed, text.tentative))
+    }
+
+    fn finalize(mut self) -> anyhow::Result<String> {
+        Stream::finalize(&mut self)?;
+        // `full` is authoritative; the committed text is never revised.
+        Ok(self.text().full)
+    }
+}
+
+impl StreamingEngine for StreamingLease<'_> {
+    type Stream<'a>
+        = Stream<'a>
+    where
+        Self: 'a;
+
+    fn begin_stream(&mut self) -> anyhow::Result<Stream<'_>> {
+        Ok(self
+            .session()
+            .stream(&RunOptions::default(), &StreamOptions::default())?)
+    }
+}
+
+/// The overlay puts a space between the two texts, so move a word that is only
+/// partly committed into the tentative one.
+fn split_at_word_boundary(mut committed: String, mut tentative: String) -> (String, String) {
+    if !tentative.is_empty() && !tentative.starts_with(char::is_whitespace) {
+        let boundary = committed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(index, c)| index + c.len_utf8());
+        tentative.insert_str(0, &committed.split_off(boundary));
+    }
+    (committed, tentative)
+}
+
+/// Stream one recording. `finish` delivers the recorded audio when it has
+/// stopped, and disconnects if the recording is abandoned instead.
+///
+/// Returns the final text, or `None` if there is none: the recording was
+/// abandoned, the model was not ready before it stopped, or streaming failed.
+fn stream_worker<E: StreamingEngine>(
+    finish: &mpsc::Receiver<Vec<f32>>,
+    interval: Duration,
+    mut acquire: impl FnMut() -> Option<E>,
+    snapshot: impl Fn(usize) -> Option<AudioSnapshot>,
+    clean: impl Fn(&str) -> String,
+    publish: impl Fn(LiveText),
+) -> Option<String> {
+    // The model may still be loading. Audio recorded meanwhile is kept by the
+    // recorder, so nothing is lost by waiting.
+    let mut engine = loop {
+        if let Some(engine) = acquire() {
+            break engine;
+        }
+        let Err(RecvTimeoutError::Timeout) = finish.recv_timeout(interval) else {
+            return None;
+        };
+    };
+    let mut stream = engine
+        .begin_stream()
+        .map_err(|error| warn!("Failed to start streaming: {error}"))
+        .ok()?;
+
+    let mut fed_samples = 0;
+    let mut shown = LiveText::default();
+    loop {
+        match finish.recv_timeout(interval) {
+            Err(RecvTimeoutError::Timeout) => {
+                let Some(recorded) = snapshot(fed_samples) else {
+                    continue;
+                };
+                if recorded.samples.is_empty() {
+                    continue;
+                }
+                let (committed, tentative) = stream
+                    .feed(&recorded.samples)
+                    .map_err(|error| warn!("Streaming transcription failed: {error}"))
+                    .ok()?;
+                fed_samples = recorded.total_samples;
+
+                let (committed, tentative) = split_at_word_boundary(committed, tentative);
+                let text = LiveText {
+                    committed: clean(&committed),
+                    tentative: clean(&tentative),
+                };
+                if text != shown {
+                    shown = text.clone();
+                    publish(text);
+                }
+            }
+            Ok(audio) => {
+                let rest = audio.get(fed_samples..).unwrap_or_default();
+                let fed = if rest.is_empty() {
+                    Ok(())
+                } else {
+                    stream.feed(rest).map(drop)
+                };
+                return fed
+                    .and_then(|()| stream.finalize())
+                    .map(|text| clean(&text))
+                    .map_err(|error| warn!("Failed to finish streaming: {error}"))
+                    .ok();
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+enum Worker {
+    Chunked {
+        stop: mpsc::Sender<()>,
+        handle: JoinHandle<LiveDictationState>,
+    },
+    /// Takes the recorded audio once it has stopped. Dropping the sender
+    /// abandons the stream.
+    Streaming {
+        finish: mpsc::Sender<Vec<f32>>,
+        handle: JoinHandle<Option<String>>,
+    },
+}
+
 /// A session that has been told to stop.
 pub struct StoppedSession {
     pub session_id: u64,
-    worker: JoinHandle<LiveDictationState>,
+    worker: Worker,
 }
 
 impl StoppedSession {
-    /// Wait for the worker, including any inference it has in progress, and
-    /// take what it transcribed.
-    pub fn join(self) -> LiveDictationState {
-        self.worker.join().unwrap_or_else(|_| {
-            warn!("The live dictation worker panicked");
-            LiveDictationState::default()
-        })
+    /// The transcript of the finished recording, after waiting for any
+    /// inference the worker has in progress. Arguments are those of
+    /// [`finalize_transcript`].
+    pub fn final_transcript<F>(
+        self,
+        final_samples: Vec<f32>,
+        raw_sample_count: usize,
+        mut transcribe: F,
+    ) -> anyhow::Result<String>
+    where
+        F: FnMut(Vec<f32>) -> anyhow::Result<String>,
+    {
+        match self.worker {
+            Worker::Chunked { handle, .. } => {
+                let state = handle.join().unwrap_or_else(|_| {
+                    warn!("The live dictation worker panicked");
+                    LiveDictationState::default()
+                });
+                finalize_transcript(&state, final_samples, raw_sample_count, transcribe)
+            }
+            Worker::Streaming { finish, handle } => {
+                let recorded = final_samples
+                    .get(..raw_sample_count)
+                    .unwrap_or(&final_samples);
+                // Fails only if the worker has already given up.
+                let _ = finish.send(recorded.to_vec());
+                match handle.join() {
+                    Ok(Some(text)) => Ok(text),
+                    outcome => {
+                        if outcome.is_err() {
+                            warn!("The streaming worker panicked");
+                        }
+                        info!("The recording was not streamed, transcribing in full");
+                        transcribe(final_samples)
+                    }
+                }
+            }
+        }
     }
 }
 
 struct RunningSession {
     id: u64,
-    stop: mpsc::Sender<()>,
-    worker: JoinHandle<LiveDictationState>,
+    worker: Worker,
 }
 
 #[derive(Default)]
@@ -382,10 +565,13 @@ impl Sessions {
         matches!(&self.running, Some(session) if session.id == session_id)
     }
 
-    /// Signal the running worker to stop, without waiting for it.
+    /// Signal the running worker to stop, without waiting for it. A streaming
+    /// worker is abandoned if the returned session is dropped.
     fn stop_running(&mut self) -> Option<StoppedSession> {
         let session = self.running.take()?;
-        let _ = session.stop.send(());
+        if let Worker::Chunked { stop, .. } = &session.worker {
+            let _ = stop.send(());
+        }
         Some(StoppedSession {
             session_id: session.id,
             worker: session.worker,
@@ -415,13 +601,79 @@ impl LiveDictationController {
         let transcriptions = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let binding_id = binding_id.to_string();
         let app = app.clone();
+        let overlay = app.clone();
+        let publish = move |payload| emit_to_overlay(&overlay, payload);
 
-        self.start_with(
-            TICK_INTERVAL,
-            move |from_sample| recordings.snapshot_samples(&binding_id, from_sample),
-            move |audio| transcriptions.transcribe_partial(audio),
-            move |payload| emit_to_overlay(&app, payload),
-        );
+        if transcriptions.is_streaming_model_selected() {
+            self.start_streaming_with(
+                move |finish, publish| {
+                    stream_worker(
+                        finish,
+                        STREAM_INTERVAL,
+                        || transcriptions.try_lease_streaming_session(),
+                        |from_sample| recordings.snapshot_samples(&binding_id, from_sample),
+                        |text| clean_transcript(text, &get_settings(&app)),
+                        publish,
+                    )
+                },
+                publish,
+            );
+        } else {
+            self.start_with(
+                TICK_INTERVAL,
+                move |from_sample| recordings.snapshot_samples(&binding_id, from_sample),
+                move |audio| transcriptions.transcribe_partial(audio),
+                publish,
+            );
+        }
+    }
+
+    /// Replace any running session with the one `spawn` starts.
+    fn register(&self, spawn: impl FnOnce(Self, u64) -> Worker) -> u64 {
+        // Held until the new session is registered, so its worker sees it.
+        let mut sessions = self.lock();
+        sessions.stop_running();
+        sessions.awaiting_final = None;
+        sessions.last_id += 1;
+        let session_id = sessions.last_id;
+        sessions.running = Some(RunningSession {
+            id: session_id,
+            worker: spawn(self.clone(), session_id),
+        });
+
+        session_id
+    }
+
+    fn publish_partial<E>(&self, session_id: u64, text: LiveText, publish: &E)
+    where
+        E: Fn(LiveTranscriptPayload),
+    {
+        let sessions = self.lock();
+        if sessions.is_running(session_id) {
+            publish(LiveTranscriptPayload {
+                session_id,
+                committed: text.committed,
+                tentative: text.tentative,
+                is_final: false,
+            });
+        }
+    }
+
+    /// `work` runs [`stream_worker`], whose partials go to the given callback.
+    fn start_streaming_with<W, E>(&self, work: W, publish: E) -> u64
+    where
+        W: FnOnce(&mpsc::Receiver<Vec<f32>>, &dyn Fn(LiveText)) -> Option<String> + Send + 'static,
+        E: Fn(LiveTranscriptPayload) + Send + 'static,
+    {
+        let (finish, finished) = mpsc::channel();
+        self.register(|controller, session_id| {
+            let handle = thread::spawn(move || {
+                work(&finished, &|text| {
+                    controller.publish_partial(session_id, text, &publish)
+                })
+            });
+            Worker::Streaming { finish, handle }
+        })
     }
 
     fn start_with<S, T, E>(&self, interval: Duration, snapshot: S, transcribe: T, publish: E) -> u64
@@ -430,65 +682,44 @@ impl LiveDictationController {
         T: Fn(Vec<f32>) -> anyhow::Result<Option<String>> + Send + 'static,
         E: Fn(LiveTranscriptPayload) + Send + 'static,
     {
-        let (stop_tx, stop_rx) = mpsc::channel();
-        // Held until the new session is registered, so its worker sees it.
-        let mut sessions = self.lock();
-        sessions.stop_running();
-        sessions.awaiting_final = None;
-        sessions.last_id += 1;
-        let session_id = sessions.last_id;
-
-        let controller = self.clone();
-        let worker = thread::spawn(move || {
-            let mut state = LiveDictationState::default();
-            // A slow machine rests at least as long as its last update took,
-            // so inference never runs back to back.
-            let mut last_duration = Duration::ZERO;
-            while let Err(RecvTimeoutError::Timeout) =
-                stop_rx.recv_timeout(interval.max(last_duration))
-            {
-                let Some(recorded) = snapshot(state.committed_sample_offset()) else {
-                    continue;
-                };
-                let started = Instant::now();
-                let update = state.advance(&recorded, |audio| {
-                    if controller.lock().is_running(session_id) {
-                        transcribe(audio.to_vec())
-                    } else {
-                        Ok(None)
-                    }
-                });
-                last_duration = started.elapsed();
-                match update {
-                    Ok(Some(text)) => {
-                        let sessions = controller.lock();
-                        if sessions.is_running(session_id) {
-                            publish(LiveTranscriptPayload {
-                                session_id,
-                                committed: text.committed,
-                                tentative: text.tentative,
-                                is_final: false,
-                            });
+        let (stop, stop_rx) = mpsc::channel();
+        self.register(|controller, session_id| {
+            let handle = thread::spawn(move || {
+                let mut state = LiveDictationState::default();
+                // A slow machine rests at least as long as its last update
+                // took, so inference never runs back to back.
+                let mut last_duration = Duration::ZERO;
+                while let Err(RecvTimeoutError::Timeout) =
+                    stop_rx.recv_timeout(interval.max(last_duration))
+                {
+                    let Some(recorded) = snapshot(state.committed_sample_offset()) else {
+                        continue;
+                    };
+                    let started = Instant::now();
+                    let update = state.advance(&recorded, |audio| {
+                        if controller.lock().is_running(session_id) {
+                            transcribe(audio.to_vec())
+                        } else {
+                            Ok(None)
                         }
+                    });
+                    last_duration = started.elapsed();
+                    match update {
+                        Ok(Some(text)) => controller.publish_partial(session_id, text, &publish),
+                        Ok(None) => {}
+                        Err(error) => warn!("Live transcription failed: {error}"),
                     }
-                    Ok(None) => {}
-                    Err(error) => warn!("Live transcription failed: {error}"),
                 }
-            }
-            state
-        });
-        sessions.running = Some(RunningSession {
-            id: session_id,
-            stop: stop_tx,
-            worker,
-        });
-
-        session_id
+                state
+            });
+            Worker::Chunked { stop, handle }
+        })
     }
 
     /// Stop publishing partials, without waiting for the worker. Returns the
-    /// session to [`join`](StoppedSession::join) and to pass to
-    /// [`emit_final`](Self::emit_final), or `None` if none was running.
+    /// session to get the [`final_transcript`](StoppedSession::final_transcript)
+    /// from and to pass to [`emit_final`](Self::emit_final), or `None` if none
+    /// was running.
     pub fn stop(&self) -> Option<StoppedSession> {
         let mut sessions = self.lock();
         let session = sessions.stop_running()?;
@@ -538,7 +769,6 @@ fn emit_to_overlay(app: &AppHandle, payload: LiveTranscriptPayload) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managers::transcription::clean_transcript;
     use crate::settings::get_default_settings;
 
     const SECOND: usize = SAMPLE_RATE;
@@ -1098,14 +1328,278 @@ mod tests {
         let session = controller.stop().unwrap();
         release.send(()).unwrap();
 
-        // Joining yields what the in-flight inference produced, unpublished.
-        let state = session.join();
-        assert_eq!(state.last_tentative_text, "late");
-        assert_eq!(state.last_transcribed_samples, SECOND);
+        // The final transcript uses what the in-flight inference produced,
+        // which was not published.
+        let text = session.final_transcript(numbered_audio(1), SECOND, |_| panic!("inference"));
+        assert_eq!(text.unwrap(), "late");
         assert_eq!(
             published.recv_timeout(Duration::from_secs(2)),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    /// What a fake streaming engine was asked to do.
+    #[derive(Default)]
+    struct FakeLog {
+        feeds: Vec<Vec<f32>>,
+        finalized: bool,
+        /// The engine was dropped, which returns the real one to the manager.
+        returned: bool,
+    }
+
+    /// A streaming engine that always hears `committed` and `tentative`.
+    struct FakeEngine {
+        log: Arc<Mutex<FakeLog>>,
+        committed: &'static str,
+        tentative: &'static str,
+        fail: bool,
+    }
+
+    impl FakeEngine {
+        fn new(log: &Arc<Mutex<FakeLog>>) -> Self {
+            Self {
+                log: Arc::clone(log),
+                committed: "um hello ",
+                tentative: "uh there",
+                fail: false,
+            }
+        }
+    }
+
+    impl Drop for FakeEngine {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().returned = true;
+        }
+    }
+
+    impl StreamingEngine for FakeEngine {
+        type Stream<'a> = &'a mut FakeEngine;
+
+        fn begin_stream(&mut self) -> anyhow::Result<&mut FakeEngine> {
+            Ok(self)
+        }
+    }
+
+    impl StreamingTranscriber for &mut FakeEngine {
+        fn feed(&mut self, samples: &[f32]) -> anyhow::Result<(String, String)> {
+            anyhow::ensure!(!self.fail, "feed failed");
+            self.log.lock().unwrap().feeds.push(samples.to_vec());
+            Ok((self.committed.to_string(), self.tentative.to_string()))
+        }
+
+        fn finalize(self) -> anyhow::Result<String> {
+            self.log.lock().unwrap().finalized = true;
+            Ok(format!("{}{}", self.committed, self.tentative))
+        }
+    }
+
+    /// Distinct sample values, so the audio fed can be compared exactly.
+    fn ramp(length: usize) -> Vec<f32> {
+        (0..length).map(|sample| sample as f32).collect()
+    }
+
+    fn snapshot_of(length: usize, from: usize) -> AudioSnapshot {
+        AudioSnapshot {
+            samples: ramp(length).split_off(from),
+            total_samples: length,
+            pause_offsets: Vec::new(),
+        }
+    }
+
+    /// Run the streaming worker over a recording that has each of `lengths` in
+    /// turn and stops at `final_length`.
+    fn stream_recording(
+        engine: impl Fn() -> FakeEngine,
+        lengths: &[usize],
+        final_length: usize,
+        clean: impl Fn(&str) -> String,
+    ) -> (Option<String>, Vec<LiveText>) {
+        let (finish, finished) = mpsc::channel();
+        let remaining = std::cell::RefCell::new(lengths.iter());
+        let published = std::cell::RefCell::new(Vec::new());
+        let text = stream_worker(
+            &finished,
+            Duration::from_millis(1),
+            || Some(engine()),
+            |from| match remaining.borrow_mut().next() {
+                Some(&length) => Some(snapshot_of(length, from)),
+                None => {
+                    finish.send(ramp(final_length)).unwrap();
+                    None
+                }
+            },
+            clean,
+            |text| published.borrow_mut().push(text),
+        );
+        (text, published.into_inner())
+    }
+
+    #[test]
+    fn streaming_feeds_every_sample_exactly_once() {
+        let log = Arc::default();
+
+        // The second update brings no new audio.
+        let (text, published) = stream_recording(
+            || FakeEngine::new(&log),
+            &[100, 100, 250],
+            400,
+            str::to_string,
+        );
+
+        assert_eq!(text.unwrap(), "um hello uh there");
+        // Unchanged text is published only once.
+        assert_eq!(published.len(), 1);
+        let log = log.lock().unwrap();
+        let lengths: Vec<_> = log.feeds.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [100, 150, 150]);
+        assert_eq!(log.feeds.concat(), ramp(400));
+        assert!(log.finalized && log.returned);
+    }
+
+    #[test]
+    fn stopping_with_everything_fed_only_finalizes() {
+        let log = Arc::default();
+
+        stream_recording(|| FakeEngine::new(&log), &[300], 300, str::to_string);
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.feeds, [ramp(300)]);
+        assert!(log.finalized);
+    }
+
+    #[test]
+    fn streamed_text_follows_the_filler_removal_setting_without_post_processing() {
+        let mut settings = get_default_settings();
+        settings.post_process_enabled = false;
+        settings.app_language = "en".to_string();
+
+        for (enabled, committed, tentative) in
+            [(true, "hello", "there"), (false, "um hello", "uh there")]
+        {
+            settings.filler_removal_enabled = enabled;
+            let log = Arc::default();
+
+            let (text, published) = stream_recording(
+                || FakeEngine::new(&log),
+                &[100],
+                100,
+                |text| clean_transcript(text, &settings),
+            );
+
+            assert_eq!(
+                published,
+                [LiveText {
+                    committed: committed.to_string(),
+                    tentative: tentative.to_string(),
+                }]
+            );
+            assert_eq!(text.unwrap(), format!("{committed} {tentative}"));
+        }
+    }
+
+    #[test]
+    fn a_partly_committed_word_stays_whole() {
+        let split = |committed: &str, tentative: &str| {
+            split_at_word_boundary(committed.to_string(), tentative.to_string())
+        };
+        let parts = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        assert_eq!(split("say hel", "lo there"), parts("say ", "hello there"));
+        assert_eq!(split("hel", "lo"), parts("", "hello"));
+        assert_eq!(split("say hello", " there"), parts("say hello", " there"));
+        assert_eq!(split("say ", "hello"), parts("say ", "hello"));
+        assert_eq!(split("say hello", ""), parts("say hello", ""));
+    }
+
+    /// Start a streaming session over a 100 sample recording. `ready` says
+    /// whether the model is loaded.
+    fn start_streaming_session(
+        controller: &LiveDictationController,
+        log: &Arc<Mutex<FakeLog>>,
+        ready: bool,
+        fail: bool,
+    ) -> mpsc::Receiver<LiveTranscriptPayload> {
+        let (publish, published) = mpsc::channel();
+        let log = Arc::clone(log);
+        controller.start_streaming_with(
+            move |finish, publish| {
+                stream_worker(
+                    finish,
+                    Duration::from_millis(5),
+                    || {
+                        ready.then(|| {
+                            let mut engine = FakeEngine::new(&log);
+                            engine.fail = fail;
+                            engine
+                        })
+                    },
+                    |from| Some(snapshot_of(100, from)),
+                    str::to_string,
+                    publish,
+                )
+            },
+            move |payload| {
+                let _ = publish.send(payload);
+            },
+        );
+        published
+    }
+
+    #[test]
+    fn a_streamed_recording_finishes_with_only_the_audio_not_yet_fed() {
+        let controller = LiveDictationController::default();
+        let log = Arc::default();
+        let published = start_streaming_session(&controller, &log, true, false);
+        let partial = published.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!partial.is_final);
+
+        let session = controller.stop().unwrap();
+        // 160 recorded samples, then padding that is not part of the recording.
+        let mut samples = ramp(160);
+        samples.resize(200, 0.0);
+        let text = session.final_transcript(samples, 160, |_| panic!("batch inference"));
+
+        assert_eq!(text.unwrap(), "um hello uh there");
+        let log = log.lock().unwrap();
+        assert_eq!(log.feeds, [ramp(100), ramp(160).split_off(100)]);
+        assert!(log.finalized && log.returned);
+    }
+
+    #[test]
+    fn cancelling_a_stream_abandons_it_without_finalizing() {
+        let controller = LiveDictationController::default();
+        let log: Arc<Mutex<FakeLog>> = Arc::default();
+        let published = start_streaming_session(&controller, &log, true, false);
+        published.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        controller.cancel();
+
+        // The worker ends, dropping its sender, and publishes nothing more.
+        assert_eq!(
+            published.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        let log = log.lock().unwrap();
+        assert!(!log.finalized && log.returned);
+    }
+
+    #[test]
+    fn a_recording_that_could_not_be_streamed_is_transcribed_in_full() {
+        // The model never became ready, and the stream failed.
+        for (ready, fail) in [(false, false), (true, true)] {
+            let controller = LiveDictationController::default();
+            let log = Arc::default();
+            let _published = start_streaming_session(&controller, &log, ready, fail);
+
+            let session = controller.stop().unwrap();
+            let text = session.final_transcript(ramp(160), 160, |audio| {
+                assert_eq!(audio, ramp(160));
+                Ok("batch".to_string())
+            });
+
+            assert_eq!(text.unwrap(), "batch");
+            assert!(!log.lock().unwrap().finalized);
+        }
     }
 
     #[test]

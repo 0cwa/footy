@@ -6,6 +6,7 @@ This guide covers building Footy from source.
 
 - [Rust](https://rustup.rs/) (latest stable)
 - [Bun](https://bun.sh/)
+- [CMake](https://cmake.org/) (the streaming speech engine is built from source)
 - [Tauri prerequisites](https://tauri.app/start/prerequisites/)
 
 ### macOS

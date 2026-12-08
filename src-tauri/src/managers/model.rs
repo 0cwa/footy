@@ -19,7 +19,10 @@ use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub enum EngineType {
+    /// ONNX Runtime, from a model directory.
     Parakeet,
+    /// transcribe.cpp, from a single GGUF file.
+    ParakeetStreaming,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -43,6 +46,7 @@ pub struct ModelInfo {
     pub supported_languages: Vec<String>, // Languages this model can transcribe
     pub supports_language_selection: bool, // Whether the user can explicitly pick a language
     pub is_custom: bool,            // Whether this is a user-provided custom model
+    pub supports_streaming: bool,   // Whether live dictation can feed the model as audio arrives
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -97,6 +101,25 @@ impl ModelManager {
             fs::create_dir_all(&models_dir)?;
         }
 
+        let manager = Self {
+            app_handle: app_handle.clone(),
+            models_dir,
+            available_models: Mutex::new(Self::builtin_models()),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            extracting_models: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        // Check which models are already downloaded
+        manager.update_download_status()?;
+
+        // Auto-select a model if none is currently selected
+        manager.auto_select_model_if_needed()?;
+
+        Ok(manager)
+    }
+
+    /// The models Footy offers, before checking what is on disk.
+    fn builtin_models() -> HashMap<String, ModelInfo> {
         let mut available_models = HashMap::new();
 
         // Add NVIDIA Parakeet models (directory-based)
@@ -124,6 +147,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                supports_streaming: false,
             },
         );
 
@@ -161,24 +185,40 @@ impl ModelManager {
                 supported_languages: parakeet_v3_languages,
                 supports_language_selection: false,
                 is_custom: false,
+                supports_streaming: false,
             },
         );
 
-        let manager = Self {
-            app_handle: app_handle.clone(),
-            models_dir,
-            available_models: Mutex::new(available_models),
-            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
-            extracting_models: Arc::new(Mutex::new(HashSet::new())),
-        };
+        // A true streaming model, run by transcribe.cpp from a single file.
+        available_models.insert(
+            "parakeet-unified-en-0.6b".to_string(),
+            ModelInfo {
+                id: "parakeet-unified-en-0.6b".to_string(),
+                name: "Parakeet Unified".to_string(),
+                description: "English only. Transcribes while you speak.".to_string(),
+                filename: "parakeet-unified-en-0.6b-Q8_0.gguf".to_string(),
+                url: Some("https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf".to_string()),
+                sha256: Some(
+                    "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795".to_string(),
+                ),
+                size_mb: 697,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::ParakeetStreaming,
+                accuracy_score: 0.85,
+                speed_score: 0.70,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: vec!["en".to_string()],
+                supports_language_selection: false,
+                is_custom: false,
+                supports_streaming: true,
+            },
+        );
 
-        // Check which models are already downloaded
-        manager.update_download_status()?;
-
-        // Auto-select a model if none is currently selected
-        manager.auto_select_model_if_needed()?;
-
-        Ok(manager)
+        available_models
     }
 
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
@@ -195,52 +235,40 @@ impl ModelManager {
         let mut models = self.available_models.lock().unwrap();
 
         for model in models.values_mut() {
-            if model.is_directory {
-                // For directory-based models, check if the directory exists
-                let model_path = self.models_dir.join(&model.filename);
-                let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
-                let extracting_path = self
-                    .models_dir
-                    .join(format!("{}.extracting", &model.filename));
-
-                // Clean up any leftover .extracting directories from interrupted extractions
-                // But only if this model is NOT currently being extracted
-                let is_currently_extracting = {
-                    let extracting = self.extracting_models.lock().unwrap();
-                    extracting.contains(&model.id)
-                };
-                if extracting_path.exists() && !is_currently_extracting {
-                    warn!("Cleaning up interrupted extraction for model: {}", model.id);
-                    let _ = fs::remove_dir_all(&extracting_path);
-                }
-
-                model.is_downloaded = model_path.exists() && model_path.is_dir();
-                model.is_downloading = false;
-
-                // Get partial file size if it exists (for the .tar.gz being downloaded)
-                if partial_path.exists() {
-                    model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
-                } else {
-                    model.partial_size = 0;
-                }
-            } else {
-                // For file-based models (existing logic)
-                let model_path = self.models_dir.join(&model.filename);
-                let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
-
-                model.is_downloaded = model_path.exists();
-                model.is_downloading = false;
-
-                // Get partial file size if it exists
-                if partial_path.exists() {
-                    model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
-                } else {
-                    model.partial_size = 0;
-                }
-            }
+            let is_currently_extracting = {
+                let extracting = self.extracting_models.lock().unwrap();
+                extracting.contains(&model.id)
+            };
+            Self::refresh_status(&self.models_dir, model, is_currently_extracting);
         }
 
         Ok(())
+    }
+
+    /// Set the download fields of `model` from what is in `models_dir`.
+    fn refresh_status(models_dir: &Path, model: &mut ModelInfo, is_currently_extracting: bool) {
+        let model_path = models_dir.join(&model.filename);
+        let partial_path = models_dir.join(format!("{}.partial", &model.filename));
+
+        if model.is_directory {
+            let extracting_path = models_dir.join(format!("{}.extracting", &model.filename));
+
+            // Clean up any leftover .extracting directories from interrupted extractions
+            // But only if this model is NOT currently being extracted
+            if extracting_path.exists() && !is_currently_extracting {
+                warn!("Cleaning up interrupted extraction for model: {}", model.id);
+                let _ = fs::remove_dir_all(&extracting_path);
+            }
+
+            // For directory-based models, check if the directory exists
+            model.is_downloaded = model_path.exists() && model_path.is_dir();
+        } else {
+            model.is_downloaded = model_path.is_file();
+        }
+        model.is_downloading = false;
+
+        // Get partial file size if it exists
+        model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
     }
 
     fn auto_select_model_if_needed(&self) -> Result<()> {
@@ -333,6 +361,12 @@ impl ModelManager {
             hasher.update(&buffer[..n]);
         }
         Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    /// Move a verified single-file download to its final name.
+    fn install_model_file(partial_path: &Path, model_path: &Path) -> Result<()> {
+        fs::rename(partial_path, model_path)?;
+        Ok(())
     }
 
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
@@ -647,8 +681,7 @@ impl ModelManager {
             // Remove the downloaded tar.gz file
             let _ = fs::remove_file(&partial_path);
         } else {
-            // Move partial file to final location for file-based models
-            fs::rename(&partial_path, &model_path)?;
+            Self::install_model_file(&partial_path, &model_path)?;
         }
 
         // Disarm the guard — success path does its own cleanup because it
@@ -675,23 +708,10 @@ impl ModelManager {
         Ok(())
     }
 
-    pub fn delete_model(&self, model_id: &str) -> Result<()> {
-        debug!("ModelManager: delete_model called for: {}", model_id);
-
-        let model_info = {
-            let models = self.available_models.lock().unwrap();
-            models.get(model_id).cloned()
-        };
-
-        let model_info =
-            model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
-
-        debug!("ModelManager: Found model info: {:?}", model_info);
-
-        let model_path = self.models_dir.join(&model_info.filename);
-        let partial_path = self
-            .models_dir
-            .join(format!("{}.partial", &model_info.filename));
+    /// Delete the downloaded model and any partial download of it.
+    fn delete_model_files(models_dir: &Path, model_info: &ModelInfo) -> Result<()> {
+        let model_path = models_dir.join(&model_info.filename);
+        let partial_path = models_dir.join(format!("{}.partial", &model_info.filename));
         debug!("ModelManager: Model path: {:?}", model_path);
         debug!("ModelManager: Partial path: {:?}", partial_path);
 
@@ -726,6 +746,24 @@ impl ModelManager {
         if !deleted_something {
             return Err(anyhow::anyhow!("No model files found to delete"));
         }
+
+        Ok(())
+    }
+
+    pub fn delete_model(&self, model_id: &str) -> Result<()> {
+        debug!("ModelManager: delete_model called for: {}", model_id);
+
+        let model_info = {
+            let models = self.available_models.lock().unwrap();
+            models.get(model_id).cloned()
+        };
+
+        let model_info =
+            model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        debug!("ModelManager: Found model info: {:?}", model_info);
+
+        Self::delete_model_files(&self.models_dir, &model_info)?;
 
         // Custom models should be removed from the list entirely since they
         // have no download URL and can't be re-downloaded
@@ -828,6 +866,56 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_the_unified_model_streams() {
+        let models = ModelManager::builtin_models();
+        let streaming: Vec<_> = models.values().filter(|m| m.supports_streaming).collect();
+
+        assert_eq!(models.len(), 3);
+        assert_eq!(streaming.len(), 1);
+        let model = streaming[0];
+        assert_eq!(model.id, "parakeet-unified-en-0.6b");
+        assert!(matches!(model.engine_type, EngineType::ParakeetStreaming));
+        assert!(!model.is_directory);
+        assert_eq!(model.filename, "parakeet-unified-en-0.6b-Q8_0.gguf");
+        assert!(model.url.as_ref().unwrap().ends_with(&model.filename));
+        assert_eq!(
+            model.sha256.as_deref(),
+            Some("4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795")
+        );
+        assert_eq!(model.supported_languages, ["en"]);
+        assert!(!model.supports_translation);
+    }
+
+    #[test]
+    fn a_single_file_model_is_installed_and_deleted() {
+        let dir = TempDir::new().unwrap();
+        let mut model = ModelManager::builtin_models()
+            .remove("parakeet-unified-en-0.6b")
+            .unwrap();
+        let model_path = dir.path().join(&model.filename);
+        let partial_path = dir.path().join(format!("{}.partial", model.filename));
+        let refresh = |model: &mut ModelInfo| {
+            ModelManager::refresh_status(dir.path(), model, false);
+            (model.is_downloaded, model.partial_size)
+        };
+
+        fs::write(&partial_path, b"weights").unwrap();
+        assert_eq!(refresh(&mut model), (false, 7));
+
+        let sha256 = ModelManager::compute_sha256(&partial_path).unwrap();
+        ModelManager::verify_sha256(&partial_path, Some(&sha256), &model.id).unwrap();
+        ModelManager::install_model_file(&partial_path, &model_path).unwrap();
+        assert!(!partial_path.exists());
+        assert_eq!(fs::read(&model_path).unwrap(), b"weights");
+        assert_eq!(refresh(&mut model), (true, 0));
+
+        ModelManager::delete_model_files(dir.path(), &model).unwrap();
+        assert!(!model_path.exists());
+        assert_eq!(refresh(&mut model), (false, 0));
+        assert!(ModelManager::delete_model_files(dir.path(), &model).is_err());
+    }
 
     // ── SHA256 verification tests ─────────────────────────────────────────────
 

@@ -1,7 +1,7 @@
 use crate::audio_toolkit::apply_custom_words;
 use crate::audio_toolkit::text::{apply_filler_removal, filler_language};
 use crate::managers::audio::{pad_short_audio, AudioRecordingManager};
-use crate::managers::model::ModelManager;
+use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting};
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -9,10 +9,11 @@ use serde::Serialize;
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
+use transcribe_cpp::{Model, RunOptions, Session};
 use transcribe_rs::onnx::{
     parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity},
     Quantization,
@@ -28,6 +29,8 @@ pub struct ModelStateEvent {
 
 enum LoadedEngine {
     Parakeet(ParakeetModel),
+    /// The session keeps its transcribe.cpp model alive.
+    ParakeetStreaming(Session),
 }
 
 /// Holds the loaded engine while allowing inference to check it out without
@@ -122,6 +125,39 @@ impl Drop for LoadingGuard {
     }
 }
 
+/// The streaming engine, checked out for one live recording. It holds the
+/// inference lock, so no other transcription runs until this is dropped, which
+/// returns the engine. One that was unloaded or switched meanwhile is freed.
+pub struct StreamingLease<'a> {
+    manager: &'a TranscriptionManager,
+    session: Option<Session>,
+    generation: u64,
+    _inference: MutexGuard<'a, ()>,
+}
+
+impl StreamingLease<'_> {
+    pub fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("present until the drop")
+    }
+}
+
+impl Drop for StreamingLease<'_> {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if thread::panicking() {
+            self.manager
+                .discard_panicked_engine(self.generation, "panic while streaming");
+        } else {
+            self.manager
+                .lock_engine()
+                .check_in(LoadedEngine::ParakeetStreaming(session), self.generation);
+            self.manager.touch_activity();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     engine: Arc<Mutex<EngineSlot<LoadedEngine>>>,
@@ -140,6 +176,9 @@ pub struct TranscriptionManager {
 
 impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
+        // Send transcribe.cpp diagnostics to the app log instead of stderr.
+        transcribe_cpp::init_logging();
+
         let manager = Self {
             engine: Arc::new(Mutex::new(EngineSlot::new())),
             inference_lock: Arc::new(Mutex::new(())),
@@ -383,14 +422,20 @@ impl TranscriptionManager {
             );
         };
 
-        let loaded_engine = {
-            ParakeetModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                let error_msg = format!("Failed to load parakeet model {}: {}", model_id, e);
-                emit_loading_failed(&error_msg);
-                anyhow::anyhow!(error_msg)
-            })?
-        };
-        let loaded_engine = LoadedEngine::Parakeet(loaded_engine);
+        let loaded_engine = match model_info.engine_type {
+            EngineType::Parakeet => ParakeetModel::load(&model_path, &Quantization::Int8)
+                .map(LoadedEngine::Parakeet)
+                .map_err(|e| e.to_string()),
+            EngineType::ParakeetStreaming => Model::load(&model_path)
+                .and_then(|model| model.session())
+                .map(LoadedEngine::ParakeetStreaming)
+                .map_err(|e| e.to_string()),
+        }
+        .map_err(|e| {
+            let error_msg = format!("Failed to load parakeet model {}: {}", model_id, e);
+            emit_loading_failed(&error_msg);
+            anyhow::anyhow!(error_msg)
+        })?;
 
         // Update the current engine and model ID
         {
@@ -602,6 +647,74 @@ impl TranscriptionManager {
         Ok(Some(clean_transcript(&raw_text, &settings)))
     }
 
+    /// Whether the selected model transcribes audio as it arrives.
+    pub fn is_streaming_model_selected(&self) -> bool {
+        let model_id = get_settings(&self.app_handle).selected_model;
+        self.model_manager
+            .get_model_info(&model_id)
+            .is_some_and(|model| model.supports_streaming)
+    }
+
+    /// Check out the selected streaming engine for a live recording. Returns
+    /// `None` without waiting while it is not loaded or something else is
+    /// transcribing.
+    pub fn try_lease_streaming_session(&self) -> Option<StreamingLease<'_>> {
+        let inference = match self.inference_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if !self.is_model_loaded_for(&get_settings(&self.app_handle).selected_model) {
+            return None;
+        }
+
+        let mut slot = self.lock_engine();
+        if !matches!(slot.engine, Some(LoadedEngine::ParakeetStreaming(_))) {
+            return None;
+        }
+        let Some((LoadedEngine::ParakeetStreaming(session), generation)) = slot.check_out() else {
+            return None;
+        };
+        drop(slot);
+        self.touch_activity();
+
+        Some(StreamingLease {
+            manager: self,
+            session: Some(session),
+            generation,
+            _inference: inference,
+        })
+    }
+
+    /// Forget an engine that panicked, unless it was already replaced.
+    fn discard_panicked_engine(&self, generation: u64, panic_msg: &str) {
+        error!(
+            "Transcription engine panicked: {}. Model has been unloaded.",
+            panic_msg
+        );
+        if !self.lock_engine().discard(generation) {
+            return;
+        }
+
+        // Clear the model ID so it will be reloaded on next attempt
+        let mut current_model = self
+            .current_model_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *current_model = None;
+        drop(current_model);
+
+        let _ = self.app_handle.emit(
+            "model-state-changed",
+            ModelStateEvent {
+                event_type: "unloaded".to_string(),
+                model_id: None,
+                model_name: None,
+                error: Some(format!("Engine panicked: {}", panic_msg)),
+            },
+        );
+    }
+
     /// Run the engine over `audio`. The caller must hold `inference_lock`.
     fn run_inference(&self, audio: &[f32]) -> Result<String> {
         // Take the engine out so we own it during transcription. No mutex is
@@ -619,27 +732,30 @@ impl TranscriptionManager {
         // Parakeet handles language internally via its built-in model.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
         // which would make the app hang indefinitely on subsequent operations.
-        let transcribe_result = catch_unwind(AssertUnwindSafe(
-            || -> Result<transcribe_rs::TranscriptionResult> {
-                match &mut engine {
-                    LoadedEngine::Parakeet(parakeet_engine) => {
-                        let params = ParakeetParams {
-                            timestamp_granularity: Some(TimestampGranularity::Segment),
-                            ..Default::default()
-                        };
-                        parakeet_engine
-                            .transcribe_with(audio, &params)
-                            .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e))
-                    }
+        let transcribe_result = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+            match &mut engine {
+                LoadedEngine::Parakeet(parakeet_engine) => {
+                    let params = ParakeetParams {
+                        timestamp_granularity: Some(TimestampGranularity::Segment),
+                        ..Default::default()
+                    };
+                    parakeet_engine
+                        .transcribe_with(audio, &params)
+                        .map(|result| result.text)
+                        .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e))
                 }
-            },
-        ));
+                LoadedEngine::ParakeetStreaming(session) => session
+                    .run(audio, &RunOptions::default())
+                    .map(|transcript| transcript.text)
+                    .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e)),
+            }
+        }));
 
         match transcribe_result {
             Ok(inner_result) => {
                 // Success or normal error — put the engine back
                 self.lock_engine().check_in(engine, generation);
-                Ok(inner_result?.text)
+                inner_result
             }
             Err(panic_payload) => {
                 // Engine panicked — do NOT put it back (it's in an unknown state).
@@ -651,30 +767,7 @@ impl TranscriptionManager {
                 } else {
                     "unknown panic".to_string()
                 };
-                error!(
-                    "Transcription engine panicked: {}. Model has been unloaded.",
-                    panic_msg
-                );
-
-                // Clear the model ID so it will be reloaded on next attempt
-                if self.lock_engine().discard(generation) {
-                    let mut current_model = self
-                        .current_model_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *current_model = None;
-                    drop(current_model);
-
-                    let _ = self.app_handle.emit(
-                        "model-state-changed",
-                        ModelStateEvent {
-                            event_type: "unloaded".to_string(),
-                            model_id: None,
-                            model_name: None,
-                            error: Some(format!("Engine panicked: {}", panic_msg)),
-                        },
-                    );
-                }
+                self.discard_panicked_engine(generation, &panic_msg);
 
                 Err(anyhow::anyhow!(
                     "Transcription engine panicked: {}. The model has been unloaded and will reload on next attempt.",
