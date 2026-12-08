@@ -2,7 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error};
-use crate::live_dictation::{finalize_transcript, LiveDictationController};
+use crate::live_dictation::LiveDictationController;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::transcription::TranscriptionManager;
@@ -557,12 +557,10 @@ impl ShortcutAction for TranscribeAction {
                             let Some(live) = live_session else {
                                 return tm.transcribe(samples);
                             };
-                            let result = finalize_transcript(
-                                &live.join(),
-                                samples,
-                                raw_sample_count,
-                                |audio| tm.transcribe(audio),
-                            );
+                            let result =
+                                live.final_transcript(samples, raw_sample_count, |audio| {
+                                    tm.transcribe(audio)
+                                });
                             // Reusing the partials skips `transcribe`, which
                             // would otherwise have done this.
                             tm.maybe_unload_immediately("live dictation");

@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Nhanh và chính xác"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Chỉ tiếng Anh. Chép lời ngay khi bạn nói."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Tối ưu hóa cho tiếng Quan Thoại Đài Loan. Hỗ trợ chuyển đổi ngôn ngữ."
@@ -93,7 +97,9 @@
       "translation": "Có thể dịch sang tiếng Anh",
       "translate": "Dịch sang tiếng Anh",
       "singleLanguage": "Chỉ hỗ trợ ngôn ngữ này",
-      "languageOnly": "Chỉ {{language}}"
+      "languageOnly": "Chỉ {{language}}",
+      "streaming": "Trực tuyến",
+      "streamingDescription": "Chép lời âm thanh ngay khi bạn nói trong chế độ đọc chính tả trực tiếp"
     },
     "cancel": "Hủy",
     "cancelDownload": "Hủy tải xuống"

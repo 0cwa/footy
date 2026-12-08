@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Szybki i dokładny"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Tylko angielski. Transkrybuje, gdy mówisz."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Zoptymalizowany dla tajwańskiego mandaryńskiego. Obsługa przełączania języków."
@@ -93,7 +97,9 @@
       "translation": "Może tłumaczyć na angielski",
       "translate": "Tłumacz na angielski",
       "singleLanguage": "Obsługuje tylko ten język",
-      "languageOnly": "Tylko {{language}}"
+      "languageOnly": "Tylko {{language}}",
+      "streaming": "Strumieniowanie",
+      "streamingDescription": "Podczas dyktowania na żywo transkrybuje dźwięk, gdy mówisz"
     },
     "cancel": "Anuluj",
     "cancelDownload": "Anuluj pobieranie"

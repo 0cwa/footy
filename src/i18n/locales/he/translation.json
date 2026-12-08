@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "מהיר ומדויק"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "אנגלית בלבד. מתמלל בזמן הדיבור."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "מותאם למנדרינית טאיוואנית. תמיכה במעבר בין שפות."
@@ -95,7 +99,9 @@
       "multiLanguage": "רב-לשוני",
       "languageOnly": "{{language}} בלבד",
       "translation": "יכול לתרגם לאנגלית",
-      "translate": "תרגם לאנגלית"
+      "translate": "תרגם לאנגלית",
+      "streaming": "תמלול רציף",
+      "streamingDescription": "מתמלל את השמע בזמן הדיבור בהכתבה חיה"
     }
   },
   "settings": {

@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Hızlı ve doğru."
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Yalnızca İngilizce. Siz konuşurken yazıya döker."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Tayvan Mandarin Çincesi için optimize edilmiş. Dil değiştirme desteği."
@@ -93,7 +97,9 @@
       "translation": "İngilizce'ye çevirebilir",
       "translate": "İngilizce'ye çevir",
       "singleLanguage": "Yalnızca bu dili destekler",
-      "languageOnly": "Yalnızca {{language}}"
+      "languageOnly": "Yalnızca {{language}}",
+      "streaming": "Akış",
+      "streamingDescription": "Canlı yazdırma sırasında siz konuşurken sesi yazıya döker"
     },
     "cancel": "İptal",
     "cancelDownload": "İndirmeyi iptal et"

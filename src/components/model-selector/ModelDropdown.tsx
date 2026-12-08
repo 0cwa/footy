@@ -50,6 +50,16 @@ const ModelDropdown: React.FC<ModelDropdownProps> = ({
                 <div>
                   <div className="text-sm text-text/80">
                     {getTranslatedModelName(model, t)}
+                    {model.supports_streaming && (
+                      <span
+                        className="ms-1.5 text-[10px] font-medium text-text/40 uppercase"
+                        title={t(
+                          "modelSelector.capabilities.streamingDescription",
+                        )}
+                      >
+                        {t("modelSelector.capabilities.streaming")}
+                      </span>
+                    )}
                     {model.is_custom && (
                       <span className="ms-1.5 text-[10px] font-medium text-text/40 uppercase">
                         {t("modelSelector.custom")}

@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "快速且准确"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "仅支持英语。边说边转录。"
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "针对台湾国语优化。支持语码转换。"
@@ -93,7 +97,9 @@
       "translation": "可翻译为英语",
       "translate": "翻译为英语",
       "singleLanguage": "仅支持此语言",
-      "languageOnly": "仅 {{language}}"
+      "languageOnly": "仅 {{language}}",
+      "streaming": "流式",
+      "streamingDescription": "实时听写时边说边转录音频"
     },
     "cancel": "取消",
     "cancelDownload": "取消下载"

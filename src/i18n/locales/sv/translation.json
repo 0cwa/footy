@@ -37,6 +37,10 @@
         "name": "Parakeet V3",
         "description": "Snabb och noggrann"
       },
+      "parakeet-unified-en-0.6b": {
+        "name": "Parakeet Unified",
+        "description": "Endast engelska. Transkriberar medan du talar."
+      },
       "breeze-asr": {
         "name": "Breeze ASR",
         "description": "Optimerad för taiwanesisk mandarin. Stöd för kodväxling."
@@ -95,7 +99,9 @@
       "multiLanguage": "Flerspråkig",
       "languageOnly": "Endast {{language}}",
       "translation": "Kan översätta till engelska",
-      "translate": "Översätt till engelska"
+      "translate": "Översätt till engelska",
+      "streaming": "Strömmande",
+      "streamingDescription": "Transkriberar ljudet medan du talar vid direktdiktering"
     }
   },
   "settings": {

@@ -6,6 +6,7 @@ import {
   Globe,
   Languages,
   Loader2,
+  Radio,
   Trash2,
 } from "lucide-react";
 import type { ModelInfo } from "@/bindings";
@@ -206,6 +207,15 @@ const ModelCard: React.FC<ModelCardProps> = ({
           >
             <Globe className="w-3.5 h-3.5" />
             <span>{getLanguageDisplayText(model.supported_languages, t)}</span>
+          </div>
+        )}
+        {model.supports_streaming && (
+          <div
+            className="flex items-center gap-1 text-xs text-text/50"
+            title={t("modelSelector.capabilities.streamingDescription")}
+          >
+            <Radio className="w-3.5 h-3.5" />
+            <span>{t("modelSelector.capabilities.streaming")}</span>
           </div>
         )}
         {model.supports_translation && (

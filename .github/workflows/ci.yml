@@ -9,6 +9,9 @@ on:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    env:
+      # Match the Flatpak build: do not tune transcribe.cpp to the runner's CPU.
+      TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_BMI2=ON"
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
