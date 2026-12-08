@@ -1,4 +1,6 @@
-use crate::audio_toolkit::{list_input_devices, vad::SmoothedVad, AudioRecorder, SileroVad};
+use crate::audio_toolkit::{
+    list_input_devices, vad::SmoothedVad, AudioRecorder, AudioSnapshot, SileroVad,
+};
 use crate::helpers::clamshell;
 use crate::settings::{get_settings, AppSettings};
 use crate::utils;
@@ -100,6 +102,21 @@ fn set_mute(mute: bool) {
 }
 
 const WHISPER_SAMPLE_RATE: usize = 16000;
+
+/// Pad audio shorter than a second, which the model handles badly.
+pub(crate) fn pad_short_audio(samples: &mut Vec<f32>) {
+    if !samples.is_empty() && samples.len() < WHISPER_SAMPLE_RATE {
+        samples.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
+    }
+}
+
+/// The audio of a finished recording.
+pub struct StoppedRecording {
+    /// Ready for transcription, padded if very short.
+    pub samples: Vec<f32>,
+    /// How many of `samples` were recorded, before any padding.
+    pub raw_sample_count: usize,
+}
 
 /* ──────────────────────────────────────────────────────────────── */
 
@@ -432,7 +449,7 @@ impl AudioRecordingManager {
         Ok(())
     }
 
-    pub fn stop_recording(&self, binding_id: &str) -> Option<Vec<f32>> {
+    pub fn stop_recording(&self, binding_id: &str) -> Option<StoppedRecording> {
         let mut state = self.state.lock().unwrap();
 
         match *state {
@@ -452,7 +469,7 @@ impl AudioRecordingManager {
                     std::thread::sleep(Duration::from_millis(settings.extra_recording_buffer_ms));
                 }
 
-                let samples = if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+                let mut samples = if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
                     match rec.stop() {
                         Ok(buf) => buf,
                         Err(e) => {
@@ -476,28 +493,20 @@ impl AudioRecordingManager {
                     }
                 }
 
-                // Pad if very short
-                let s_len = samples.len();
-                // debug!("Got {} samples", s_len);
-                if s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
-                    let mut padded = samples;
-                    padded.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
-                    Some(padded)
-                } else {
-                    Some(samples)
-                }
+                let raw_sample_count = samples.len();
+                pad_short_audio(&mut samples);
+                Some(StoppedRecording {
+                    samples,
+                    raw_sample_count,
+                })
             }
             _ => None,
         }
     }
     /// Copy the audio of the recording owned by `binding_id` from
-    /// `from_sample` on, plus its total length. Returns `None` when that
-    /// recording is not active.
-    pub fn snapshot_samples(
-        &self,
-        binding_id: &str,
-        from_sample: usize,
-    ) -> Option<(Vec<f32>, usize)> {
+    /// `from_sample` on, plus its total length and pauses. Returns `None` when
+    /// that recording is not active.
+    pub fn snapshot_samples(&self, binding_id: &str, from_sample: usize) -> Option<AudioSnapshot> {
         // Both guards are dropped before waiting for the reply, so stopping or
         // cancelling is never blocked on the recorder thread.
         let reply = while_recording(&self.state, binding_id, || {
