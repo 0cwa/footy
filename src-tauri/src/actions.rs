@@ -2,7 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error};
-use crate::live_dictation::LiveDictationController;
+use crate::live_dictation::{finalize_transcript, LiveDictationController};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::transcription::TranscriptionManager;
@@ -482,8 +482,8 @@ impl ShortcutAction for TranscribeAction {
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
-        // Prevent new live partials from starting. One already in flight still
-        // finishes before the final transcription can acquire the engine lock.
+        // Prevent new live partials from starting. One already in flight is
+        // waited for below, since the final transcript builds on it.
         // `None` when this recording had no live dictation.
         let live_session = app.state::<LiveDictationController>().stop();
 
@@ -509,19 +509,21 @@ impl ShortcutAction for TranscribeAction {
             let stop_recording_time = Instant::now();
             let rm_for_stop = Arc::clone(&rm);
             let binding_for_stop = binding_id.clone();
-            let stopped_samples = match tauri::async_runtime::spawn_blocking(move || {
+            let stopped_recording = match tauri::async_runtime::spawn_blocking(move || {
                 rm_for_stop.stop_recording(&binding_for_stop)
             })
             .await
             {
-                Ok(samples) => samples,
+                Ok(recording) => recording,
                 Err(error) => {
                     error!("Stop-recording task panicked or was cancelled: {}", error);
                     None
                 }
             };
 
-            if let Some(samples) = stopped_samples {
+            if let Some(recording) = stopped_recording {
+                let samples = recording.samples;
+                let raw_sample_count = recording.raw_sample_count;
                 debug!(
                     "Recording stopped and samples retrieved in {:?}, sample count: {}",
                     stop_recording_time.elapsed(),
@@ -548,9 +550,23 @@ impl ShortcutAction for TranscribeAction {
                     // runtime threads.
                     let transcription_time = Instant::now();
                     let tm_for_transcription = Arc::clone(&tm);
+                    let live_session_id = live_session.as_ref().map(|live| live.session_id);
                     let transcription_result =
                         match tauri::async_runtime::spawn_blocking(move || {
-                            tm_for_transcription.transcribe(samples)
+                            let tm = tm_for_transcription;
+                            let Some(live) = live_session else {
+                                return tm.transcribe(samples);
+                            };
+                            let result = finalize_transcript(
+                                &live.join(),
+                                samples,
+                                raw_sample_count,
+                                |audio| tm.transcribe(audio),
+                            );
+                            // Reusing the partials skips `transcribe`, which
+                            // would otherwise have done this.
+                            tm.maybe_unload_immediately("live dictation");
+                            result
                         })
                         .await
                         {
@@ -600,7 +616,7 @@ impl ShortcutAction for TranscribeAction {
                                 process_transcription_output(&ah, &transcription, post_process)
                                     .await;
 
-                            if let Some(session_id) = live_session {
+                            if let Some(session_id) = live_session_id {
                                 ah.state::<LiveDictationController>().emit_final(
                                     &ah,
                                     session_id,

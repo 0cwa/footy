@@ -23,10 +23,10 @@ enum Cmd {
     Start,
     Stop(mpsc::Sender<Vec<f32>>),
     /// Copy the samples recorded so far, from `from_sample` on, without
-    /// draining them. Replies with the copy and the total sample count.
+    /// draining them.
     Snapshot {
         from_sample: usize,
-        reply: mpsc::Sender<(Vec<f32>, usize)>,
+        reply: mpsc::Sender<AudioSnapshot>,
     },
     Shutdown,
 }
@@ -34,6 +34,51 @@ enum Cmd {
 enum AudioChunk {
     Samples(Vec<f32>),
     EndOfStream,
+}
+
+/// The recording in progress, as seen from some sample offset.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioSnapshot {
+    /// The samples from the requested offset on.
+    pub samples: Vec<f32>,
+    /// Length of the whole recording so far.
+    pub total_samples: usize,
+    /// Places after the requested offset where speech stopped, as offsets into
+    /// the whole recording.
+    pub pause_offsets: Vec<usize>,
+}
+
+/// What the consumer has kept of the recording in progress.
+#[derive(Default)]
+struct Capture {
+    processed_samples: Vec<f32>,
+    pause_offsets: Vec<usize>,
+    was_in_speech: bool,
+}
+
+impl Capture {
+    fn clear(&mut self) {
+        self.processed_samples.clear();
+        self.pause_offsets.clear();
+        self.was_in_speech = false;
+    }
+
+    fn snapshot(&self, from_sample: usize) -> AudioSnapshot {
+        AudioSnapshot {
+            samples: self
+                .processed_samples
+                .get(from_sample..)
+                .unwrap_or_default()
+                .to_vec(),
+            total_samples: self.processed_samples.len(),
+            pause_offsets: self
+                .pause_offsets
+                .iter()
+                .copied()
+                .filter(|&offset| offset > from_sample)
+                .collect(),
+        }
+    }
 }
 
 pub struct AudioRecorder {
@@ -229,10 +274,7 @@ impl AudioRecorder {
 
     /// Queue a snapshot of the current recording. The caller waits on the
     /// returned channel, so it can release its own locks first.
-    pub fn request_snapshot(
-        &self,
-        from_sample: usize,
-    ) -> Option<mpsc::Receiver<(Vec<f32>, usize)>> {
+    pub fn request_snapshot(&self, from_sample: usize) -> Option<mpsc::Receiver<AudioSnapshot>> {
         let tx = self.cmd_tx.as_ref()?;
         let (reply, reply_rx) = mpsc::channel();
         tx.send(Cmd::Snapshot { from_sample, reply }).ok()?;
@@ -447,11 +489,12 @@ pub fn is_no_input_device_error(error_message: &str) -> bool {
 mod tests {
     use super::{
         handle_input_block, is_microphone_access_denied, is_no_input_device_error, run_consumer,
-        AudioChunk, AudioRecorder, Cmd,
+        AudioChunk, AudioRecorder, AudioSnapshot, Cmd,
     };
+    use crate::audio_toolkit::vad::{SmoothedVad, VadFrame, VoiceActivityDetector};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     };
     use std::time::{Duration, Instant};
 
@@ -553,27 +596,157 @@ mod tests {
 
         cmd_tx.send(Cmd::Start).unwrap();
         // The reply also proves that Start was processed before audio arrives.
-        assert_eq!(snapshot(0), (Vec::new(), 0));
+        assert_eq!(snapshot(0), AudioSnapshot::default());
 
         // Two 30ms frames at 16kHz.
         sample_tx
             .send(AudioChunk::Samples(vec![0.25; 960]))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        while snapshot(0).1 < 960 && Instant::now() < deadline {
+        while snapshot(0).total_samples < 960 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        assert_eq!(snapshot(0), (vec![0.25; 960], 960));
-        assert_eq!(snapshot(900), (vec![0.25; 60], 960));
-        assert_eq!(snapshot(5_000), (Vec::new(), 960));
+        let expected = |samples: usize| AudioSnapshot {
+            samples: vec![0.25; samples],
+            total_samples: 960,
+            pause_offsets: Vec::new(),
+        };
+        assert_eq!(snapshot(0), expected(960));
+        assert_eq!(snapshot(900), expected(60));
+        assert_eq!(snapshot(5_000), expected(0));
 
         let (reply, reply_rx) = mpsc::channel();
         cmd_tx.send(Cmd::Stop(reply)).unwrap();
         sample_tx.send(AudioChunk::EndOfStream).unwrap();
         let stopped = reply_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(stopped.len(), 960, "snapshots must not drain audio");
-        assert_eq!(snapshot(0), (Vec::new(), 0));
+        assert_eq!(snapshot(0), AudioSnapshot::default());
+
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    /// Treats every silent frame as noise.
+    struct AmplitudeVad;
+
+    impl VoiceActivityDetector for AmplitudeVad {
+        fn push_frame<'a>(&'a mut self, frame: &'a [f32]) -> anyhow::Result<VadFrame<'a>> {
+            Ok(if frame[0] == 0.0 {
+                VadFrame::Noise
+            } else {
+                VadFrame::Speech(frame)
+            })
+        }
+    }
+
+    #[test]
+    fn pause_offsets_mark_each_end_of_speech_once_per_recording() {
+        const FRAME: usize = 480;
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let vad: Box<dyn VoiceActivityDetector> = Box::new(AmplitudeVad);
+        let worker = std::thread::spawn(move || {
+            let vad = Some(Arc::new(Mutex::new(vad)));
+            run_consumer(16_000, vad, sample_rx, cmd_rx, None, stop_flag)
+        });
+        let snapshot = |from_sample| {
+            let (reply, reply_rx) = mpsc::channel();
+            cmd_tx.send(Cmd::Snapshot { from_sample, reply }).unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+        let send = |level: f32, frames: usize| {
+            sample_tx
+                .send(AudioChunk::Samples(vec![level; frames * FRAME]))
+                .unwrap();
+        };
+        let wait_for = |total_samples| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while snapshot(0).total_samples < total_samples && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let record = || {
+            cmd_tx.send(Cmd::Start).unwrap();
+            assert_eq!(snapshot(0), AudioSnapshot::default());
+            // Leading silence adds no pause, each later run of speech adds one
+            // when silence follows it, however long, and the last run, with no
+            // silence after it, adds none.
+            send(0.0, 2);
+            send(0.5, 2);
+            send(0.0, 3);
+            send(0.5, 1);
+            send(0.0, 2);
+            send(0.5, 1);
+            wait_for(4 * FRAME);
+        };
+        let stop = || {
+            let (reply, reply_rx) = mpsc::channel();
+            cmd_tx.send(Cmd::Stop(reply)).unwrap();
+            sample_tx.send(AudioChunk::EndOfStream).unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        };
+
+        record();
+        assert_eq!(snapshot(0).pause_offsets, vec![2 * FRAME, 3 * FRAME]);
+        // Only the pauses after the requested offset are reported.
+        assert_eq!(snapshot(2 * FRAME).pause_offsets, vec![3 * FRAME]);
+
+        assert_eq!(stop().len(), 4 * FRAME);
+        assert_eq!(snapshot(0), AudioSnapshot::default());
+
+        // A new recording starts without the previous samples and pauses, even
+        // if the one before it was never stopped.
+        record();
+        record();
+        assert_eq!(snapshot(0).pause_offsets, vec![2 * FRAME, 3 * FRAME]);
+
+        stop();
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn smoothed_vad_marks_a_pause_only_after_its_hangover() {
+        const FRAME: usize = 480;
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        // No prefill, two frames of hangover, speech from the first voiced frame.
+        let vad: Box<dyn VoiceActivityDetector> =
+            Box::new(SmoothedVad::new(Box::new(AmplitudeVad), 0, 2, 1));
+        let worker = std::thread::spawn(move || {
+            let vad = Some(Arc::new(Mutex::new(vad)));
+            run_consumer(16_000, vad, sample_rx, cmd_rx, None, stop_flag)
+        });
+        let snapshot = || {
+            let (reply, reply_rx) = mpsc::channel();
+            cmd_tx
+                .send(Cmd::Snapshot {
+                    from_sample: 0,
+                    reply,
+                })
+                .unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+
+        cmd_tx.send(Cmd::Start).unwrap();
+        assert_eq!(snapshot(), AudioSnapshot::default());
+        // The one silent frame is bridged, the four are not.
+        for (level, frames) in [(0.5, 2), (0.0, 1), (0.5, 1), (0.0, 4), (0.5, 1)] {
+            sample_tx
+                .send(AudioChunk::Samples(vec![level; frames * FRAME]))
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while snapshot().total_samples < 7 * FRAME && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let recorded = snapshot();
+        assert_eq!(recorded.total_samples, 7 * FRAME);
+        assert_eq!(recorded.pause_offsets, vec![6 * FRAME]);
 
         cmd_tx.send(Cmd::Shutdown).unwrap();
         worker.join().unwrap();
@@ -632,7 +805,7 @@ fn run_consumer(
         Duration::from_millis(30),
     );
 
-    let mut processed_samples = Vec::<f32>::new();
+    let mut capture = Capture::default();
     let mut recording = false;
 
     // ---------- spectrum visualisation setup ---------------------------- //
@@ -650,7 +823,7 @@ fn run_consumer(
         samples: &[f32],
         recording: bool,
         vad: &Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
-        out_buf: &mut Vec<f32>,
+        capture: &mut Capture,
     ) {
         if !recording {
             return;
@@ -659,11 +832,18 @@ fn run_consumer(
         if let Some(vad_arc) = vad {
             let mut det = vad_arc.lock().unwrap();
             match det.push_frame(samples).unwrap_or(VadFrame::Speech(samples)) {
-                VadFrame::Speech(buf) => out_buf.extend_from_slice(buf),
-                VadFrame::Noise => {}
+                VadFrame::Speech(buf) => {
+                    capture.processed_samples.extend_from_slice(buf);
+                    capture.was_in_speech = true;
+                }
+                VadFrame::Noise => {
+                    if std::mem::take(&mut capture.was_in_speech) {
+                        capture.pause_offsets.push(capture.processed_samples.len());
+                    }
+                }
             }
         } else {
-            out_buf.extend_from_slice(samples);
+            capture.processed_samples.extend_from_slice(samples);
         }
     }
 
@@ -676,7 +856,7 @@ fn run_consumer(
             match cmd {
                 Cmd::Start => {
                     stop_flag.store(false, Ordering::Relaxed);
-                    processed_samples.clear();
+                    capture.clear();
                     recording = true;
                     visualizer.reset();
                     if let Some(v) = &vad {
@@ -694,7 +874,7 @@ fn run_consumer(
                         match sample_rx.recv_timeout(Duration::from_secs(2)) {
                             Ok(AudioChunk::Samples(remaining)) => {
                                 frame_resampler.push(&remaining, &mut |frame: &[f32]| {
-                                    handle_frame(frame, true, &vad, &mut processed_samples)
+                                    handle_frame(frame, true, &vad, &mut capture)
                                 });
                             }
                             Ok(AudioChunk::EndOfStream) => break,
@@ -705,19 +885,18 @@ fn run_consumer(
                         }
                     }
 
-                    frame_resampler.finish(&mut |frame: &[f32]| {
-                        handle_frame(frame, true, &vad, &mut processed_samples)
-                    });
+                    frame_resampler
+                        .finish(&mut |frame: &[f32]| handle_frame(frame, true, &vad, &mut capture));
 
-                    let _ = reply_tx.send(std::mem::take(&mut processed_samples));
+                    let _ = reply_tx.send(std::mem::take(&mut capture.processed_samples));
+                    capture.clear();
 
                     // Resume the audio callback so the consumer loop can continue
                     // receiving chunks (important for always-on microphone mode).
                     stop_flag.store(false, Ordering::Relaxed);
                 }
                 Cmd::Snapshot { from_sample, reply } => {
-                    let samples = processed_samples.get(from_sample..).unwrap_or_default();
-                    let _ = reply.send((samples.to_vec(), processed_samples.len()));
+                    let _ = reply.send(capture.snapshot(from_sample));
                 }
                 Cmd::Shutdown => {
                     stop_flag.store(true, Ordering::Relaxed);
@@ -746,7 +925,7 @@ fn run_consumer(
 
         // ---------- existing pipeline ------------------------------------ //
         frame_resampler.push(&raw, &mut |frame: &[f32]| {
-            handle_frame(frame, recording, &vad, &mut processed_samples)
+            handle_frame(frame, recording, &vad, &mut capture)
         });
     }
 }

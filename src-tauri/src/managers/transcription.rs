@@ -1,6 +1,6 @@
 use crate::audio_toolkit::apply_custom_words;
 use crate::audio_toolkit::text::{apply_filler_removal, filler_language};
-use crate::managers::audio::AudioRecordingManager;
+use crate::managers::audio::{pad_short_audio, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting};
 use anyhow::Result;
@@ -29,8 +29,6 @@ pub struct ModelStateEvent {
 enum LoadedEngine {
     Parakeet(ParakeetModel),
 }
-
-const SAMPLE_RATE: usize = 16_000;
 
 /// Holds the loaded engine while allowing inference to check it out without
 /// keeping the mutex locked. A checked-out engine still counts as loaded, and
@@ -597,9 +595,7 @@ impl TranscriptionManager {
         self.touch_activity();
 
         // Match the padding applied to short final recordings.
-        if audio.len() < SAMPLE_RATE {
-            audio.resize(SAMPLE_RATE * 5 / 4, 0.0);
-        }
+        pad_short_audio(&mut audio);
 
         let settings = get_settings(&self.app_handle);
         let raw_text = self.run_inference(&audio)?;
