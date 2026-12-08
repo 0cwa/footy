@@ -22,6 +22,12 @@ use crate::audio_toolkit::{
 enum Cmd {
     Start,
     Stop(mpsc::Sender<Vec<f32>>),
+    /// Copy the samples recorded so far, from `from_sample` on, without
+    /// draining them. Replies with the copy and the total sample count.
+    Snapshot {
+        from_sample: usize,
+        reply: mpsc::Sender<(Vec<f32>, usize)>,
+    },
     Shutdown,
 }
 
@@ -219,6 +225,18 @@ impl AudioRecorder {
                     format!("Timed out while stopping recorder: {error}"),
                 )) as Box<dyn std::error::Error>
             })
+    }
+
+    /// Queue a snapshot of the current recording. The caller waits on the
+    /// returned channel, so it can release its own locks first.
+    pub fn request_snapshot(
+        &self,
+        from_sample: usize,
+    ) -> Option<mpsc::Receiver<(Vec<f32>, usize)>> {
+        let tx = self.cmd_tx.as_ref()?;
+        let (reply, reply_rx) = mpsc::channel();
+        tx.send(Cmd::Snapshot { from_sample, reply }).ok()?;
+        Some(reply_rx)
     }
 
     pub fn close(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -519,6 +537,49 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_copies_from_an_offset_without_draining_the_recording() {
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop_flag = Arc::clone(&stop_flag);
+        let worker = std::thread::spawn(move || {
+            run_consumer(16_000, None, sample_rx, cmd_rx, None, worker_stop_flag)
+        });
+        let snapshot = |from_sample| {
+            let (reply, reply_rx) = mpsc::channel();
+            cmd_tx.send(Cmd::Snapshot { from_sample, reply }).unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+
+        cmd_tx.send(Cmd::Start).unwrap();
+        // The reply also proves that Start was processed before audio arrives.
+        assert_eq!(snapshot(0), (Vec::new(), 0));
+
+        // Two 30ms frames at 16kHz.
+        sample_tx
+            .send(AudioChunk::Samples(vec![0.25; 960]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while snapshot(0).1 < 960 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(snapshot(0), (vec![0.25; 960], 960));
+        assert_eq!(snapshot(900), (vec![0.25; 60], 960));
+        assert_eq!(snapshot(5_000), (Vec::new(), 960));
+
+        let (reply, reply_rx) = mpsc::channel();
+        cmd_tx.send(Cmd::Stop(reply)).unwrap();
+        sample_tx.send(AudioChunk::EndOfStream).unwrap();
+        let stopped = reply_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(stopped.len(), 960, "snapshots must not drain audio");
+        assert_eq!(snapshot(0), (Vec::new(), 0));
+
+        cmd_tx.send(Cmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn detects_access_is_denied() {
         assert!(is_microphone_access_denied("Access is denied"));
     }
@@ -653,6 +714,10 @@ fn run_consumer(
                     // Resume the audio callback so the consumer loop can continue
                     // receiving chunks (important for always-on microphone mode).
                     stop_flag.store(false, Ordering::Relaxed);
+                }
+                Cmd::Snapshot { from_sample, reply } => {
+                    let samples = processed_samples.get(from_sample..).unwrap_or_default();
+                    let _ = reply.send((samples.to_vec(), processed_samples.len()));
                 }
                 Cmd::Shutdown => {
                     stop_flag.store(true, Ordering::Relaxed);

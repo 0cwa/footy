@@ -477,6 +477,31 @@ impl AudioRecordingManager {
             _ => None,
         }
     }
+    /// Copy the audio of the recording owned by `binding_id` from
+    /// `from_sample` on, plus its total length. Returns `None` when that
+    /// recording is not active.
+    pub fn snapshot_samples(
+        &self,
+        binding_id: &str,
+        from_sample: usize,
+    ) -> Option<(Vec<f32>, usize)> {
+        // Both guards are dropped before waiting for the reply, so stopping or
+        // cancelling is never blocked on the recorder thread.
+        let reply = {
+            let state = self.state.lock().unwrap();
+            match &*state {
+                RecordingState::Recording { binding_id: active } if active == binding_id => {}
+                _ => return None,
+            }
+            self.recorder
+                .lock()
+                .unwrap()
+                .as_ref()?
+                .request_snapshot(from_sample)?
+        };
+        reply.recv_timeout(Duration::from_secs(2)).ok()
+    }
+
     pub fn is_recording(&self) -> bool {
         matches!(
             *self.state.lock().unwrap(),

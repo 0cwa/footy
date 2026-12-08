@@ -1,3 +1,4 @@
+use crate::live_dictation::LiveDictationController;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::transcription::TranscriptionManager;
 use crate::shortcut;
@@ -19,6 +20,11 @@ pub fn cancel_current_operation(app: &AppHandle) {
 
     // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
+
+    // Stop live partials first so none is published after the cancel
+    if let Some(live) = app.try_state::<LiveDictationController>() {
+        live.cancel();
+    }
 
     // Cancel any ongoing recording
     let audio_manager = app.state::<Arc<AudioRecordingManager>>();

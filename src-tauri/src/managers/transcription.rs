@@ -1,7 +1,8 @@
-use crate::audio_toolkit::{apply_custom_words, filter_transcription_output};
+use crate::audio_toolkit::apply_custom_words;
+use crate::audio_toolkit::text::{apply_filler_removal, filler_language};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::ModelManager;
-use crate::settings::{get_settings, ModelUnloadTimeout, OrtAcceleratorSetting};
+use crate::settings::{get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting};
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::Serialize;
@@ -29,6 +30,85 @@ enum LoadedEngine {
     Parakeet(ParakeetModel),
 }
 
+const SAMPLE_RATE: usize = 16_000;
+
+/// Holds the loaded engine while allowing inference to check it out without
+/// keeping the mutex locked. A checked-out engine still counts as loaded, and
+/// an unload or model switch during inference makes the checked-out one stale.
+struct EngineSlot<E> {
+    engine: Option<E>,
+    generation: u64,
+    checked_out: bool,
+}
+
+impl<E> EngineSlot<E> {
+    fn new() -> Self {
+        Self {
+            engine: None,
+            generation: 0,
+            checked_out: false,
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.engine.is_some() || self.checked_out
+    }
+
+    /// Load (`Some`) or unload (`None`) the engine.
+    fn replace(&mut self, engine: Option<E>) {
+        self.engine = engine;
+        self.generation += 1;
+        self.checked_out = false;
+    }
+
+    fn check_out(&mut self) -> Option<(E, u64)> {
+        let engine = self.engine.take()?;
+        self.checked_out = true;
+        Some((engine, self.generation))
+    }
+
+    /// Return a checked-out engine. A stale one is dropped.
+    fn check_in(&mut self, engine: E, generation: u64) {
+        if generation == self.generation {
+            self.engine = Some(engine);
+            self.checked_out = false;
+        }
+    }
+
+    /// Forget a checked-out engine that must not be reused. Returns false if it
+    /// was already replaced.
+    fn discard(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.replace(None);
+        true
+    }
+}
+
+/// Local text cleanup shared by live partials and final transcripts. It does
+/// not depend on LLM post-processing.
+pub(crate) fn clean_transcript(text: &str, settings: &AppSettings) -> String {
+    // Apply word correction if custom words are configured
+    let corrected = if settings.custom_words.is_empty() {
+        text.to_string()
+    } else {
+        apply_custom_words(
+            text,
+            &settings.custom_words,
+            settings.word_correction_threshold,
+        )
+    };
+
+    // Filter out filler words and hallucinations
+    apply_filler_removal(
+        &corrected,
+        settings.filler_removal_enabled,
+        filler_language(&settings.selected_language, &settings.app_language),
+        &settings.custom_filler_words,
+    )
+}
+
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
 /// Ensures the loading flag is always reset, even on early returns or panics.
 pub struct LoadingGuard {
@@ -46,7 +126,10 @@ impl Drop for LoadingGuard {
 
 #[derive(Clone)]
 pub struct TranscriptionManager {
-    engine: Arc<Mutex<Option<LoadedEngine>>>,
+    engine: Arc<Mutex<EngineSlot<LoadedEngine>>>,
+    /// Serialises model loading and inference between live partials, final
+    /// transcriptions, imports and retries.
+    inference_lock: Arc<Mutex<()>>,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
     current_model_id: Arc<Mutex<Option<String>>>,
@@ -60,7 +143,8 @@ pub struct TranscriptionManager {
 impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
-            engine: Arc::new(Mutex::new(None)),
+            engine: Arc::new(Mutex::new(EngineSlot::new())),
+            inference_lock: Arc::new(Mutex::new(())),
             model_manager,
             app_handle: app_handle.clone(),
             current_model_id: Arc::new(Mutex::new(None)),
@@ -101,7 +185,11 @@ impl TranscriptionManager {
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .map_or(false, |a| a.is_recording());
-                    if is_recording {
+                    let is_transcribing = matches!(
+                        manager_cloned.inference_lock.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                    if is_recording || is_transcribing {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -146,16 +234,21 @@ impl TranscriptionManager {
     }
 
     /// Lock the engine mutex, recovering from poison if a previous transcription panicked.
-    fn lock_engine(&self) -> MutexGuard<'_, Option<LoadedEngine>> {
+    fn lock_engine(&self) -> MutexGuard<'_, EngineSlot<LoadedEngine>> {
         self.engine.lock().unwrap_or_else(|poisoned| {
             warn!("Engine mutex was poisoned by a previous panic, recovering");
             poisoned.into_inner()
         })
     }
 
+    fn lock_inference(&self) -> MutexGuard<'_, ()> {
+        self.inference_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn is_model_loaded(&self) -> bool {
-        let engine = self.lock_engine();
-        engine.is_some()
+        self.lock_engine().is_loaded()
     }
 
     pub fn is_model_loading(&self) -> bool {
@@ -192,7 +285,7 @@ impl TranscriptionManager {
         {
             let mut engine = self.lock_engine();
             // Dropping the engine frees all resources
-            *engine = None;
+            engine.replace(None);
         }
         {
             let mut current_model = self.current_model_id.lock().unwrap();
@@ -304,7 +397,7 @@ impl TranscriptionManager {
         // Update the current engine and model ID
         {
             let mut engine = self.lock_engine();
-            *engine = Some(loaded_engine);
+            engine.replace(Some(loaded_engine));
         }
         {
             let mut current_model = self.current_model_id.lock().unwrap();
@@ -453,6 +546,8 @@ impl TranscriptionManager {
             return Ok(String::new());
         }
 
+        let _inference = self.lock_inference();
+
         // Never enter inference without the selected model. This also makes
         // direct callers (imports and retries) safe even if they forgot to
         // start a background preload first.
@@ -461,112 +556,8 @@ impl TranscriptionManager {
         // Get current settings for configuration
         let settings = get_settings(&self.app_handle);
 
-        // Perform transcription with the appropriate engine.
-        // Parakeet handles language internally via its built-in model.
-        // We use catch_unwind to prevent engine panics from poisoning the mutex,
-        // which would make the app hang indefinitely on subsequent operations.
-        let result = {
-            let mut engine_guard = self.lock_engine();
-
-            // Take the engine out so we own it during transcription.
-            // If the engine panics, we simply don't put it back (effectively unloading it)
-            // instead of poisoning the mutex.
-            let mut engine = match engine_guard.take() {
-                Some(e) => e,
-                None => {
-                    return Err(anyhow::anyhow!(
-                        "Model failed to load after auto-load attempt. Please check your model settings."
-                    ));
-                }
-            };
-
-            // Release the lock before transcribing — no mutex held during the engine call
-            drop(engine_guard);
-
-            let transcribe_result = catch_unwind(AssertUnwindSafe(
-                || -> Result<transcribe_rs::TranscriptionResult> {
-                    match &mut engine {
-                        LoadedEngine::Parakeet(parakeet_engine) => {
-                            let params = ParakeetParams {
-                                timestamp_granularity: Some(TimestampGranularity::Segment),
-                                ..Default::default()
-                            };
-                            parakeet_engine
-                                .transcribe_with(&audio, &params)
-                                .map_err(|e| {
-                                    anyhow::anyhow!("Parakeet transcription failed: {}", e)
-                                })
-                        }
-                    }
-                },
-            ));
-
-            match transcribe_result {
-                Ok(inner_result) => {
-                    // Success or normal error — put the engine back
-                    let mut engine_guard = self.lock_engine();
-                    *engine_guard = Some(engine);
-                    inner_result?
-                }
-                Err(panic_payload) => {
-                    // Engine panicked — do NOT put it back (it's in an unknown state).
-                    // The engine is dropped here, effectively unloading it.
-                    let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                        s.to_string()
-                    } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic".to_string()
-                    };
-                    error!(
-                        "Transcription engine panicked: {}. Model has been unloaded.",
-                        panic_msg
-                    );
-
-                    // Clear the model ID so it will be reloaded on next attempt
-                    {
-                        let mut current_model = self
-                            .current_model_id
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *current_model = None;
-                    }
-
-                    let _ = self.app_handle.emit(
-                        "model-state-changed",
-                        ModelStateEvent {
-                            event_type: "unloaded".to_string(),
-                            model_id: None,
-                            model_name: None,
-                            error: Some(format!("Engine panicked: {}", panic_msg)),
-                        },
-                    );
-
-                    return Err(anyhow::anyhow!(
-                        "Transcription engine panicked: {}. The model has been unloaded and will reload on next attempt.",
-                        panic_msg
-                    ));
-                }
-            }
-        };
-
-        // Apply word correction if custom words are configured
-        let corrected_result = if !settings.custom_words.is_empty() {
-            apply_custom_words(
-                &result.text,
-                &settings.custom_words,
-                settings.word_correction_threshold,
-            )
-        } else {
-            result.text
-        };
-
-        // Filter out filler words and hallucinations
-        let filtered_result = filter_transcription_output(
-            &corrected_result,
-            &settings.app_language,
-            &settings.custom_filler_words,
-        );
+        let raw_text = self.run_inference(&audio)?;
+        let final_result = clean_transcript(&raw_text, &settings);
 
         let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
@@ -580,8 +571,6 @@ impl TranscriptionManager {
             translation_note
         );
 
-        let final_result = filtered_result;
-
         if final_result.is_empty() {
             info!("Transcription result is empty");
         } else {
@@ -591,6 +580,177 @@ impl TranscriptionManager {
         self.maybe_unload_immediately("transcription");
 
         Ok(final_result)
+    }
+
+    /// Transcribe a snapshot of an in-progress recording. Returns `Ok(None)`
+    /// without loading anything when no model is ready, and never unloads it.
+    pub fn transcribe_partial(&self, mut audio: Vec<f32>) -> Result<Option<String>> {
+        if audio.is_empty() || !self.is_model_loaded() {
+            return Ok(None);
+        }
+
+        let _inference = self.lock_inference();
+        // The model may have been unloaded while we waited.
+        if !self.is_model_loaded() {
+            return Ok(None);
+        }
+        self.touch_activity();
+
+        // Match the padding applied to short final recordings.
+        if audio.len() < SAMPLE_RATE {
+            audio.resize(SAMPLE_RATE * 5 / 4, 0.0);
+        }
+
+        let settings = get_settings(&self.app_handle);
+        let raw_text = self.run_inference(&audio)?;
+        Ok(Some(clean_transcript(&raw_text, &settings)))
+    }
+
+    /// Run the engine over `audio`. The caller must hold `inference_lock`.
+    fn run_inference(&self, audio: &[f32]) -> Result<String> {
+        // Take the engine out so we own it during transcription. No mutex is
+        // held during the engine call.
+        // If the engine panics, we simply don't put it back (effectively unloading it)
+        // instead of poisoning the mutex.
+        let checked_out = self.lock_engine().check_out();
+        let Some((mut engine, generation)) = checked_out else {
+            return Err(anyhow::anyhow!(
+                "Model failed to load after auto-load attempt. Please check your model settings."
+            ));
+        };
+
+        // Perform transcription with the appropriate engine.
+        // Parakeet handles language internally via its built-in model.
+        // We use catch_unwind to prevent engine panics from poisoning the mutex,
+        // which would make the app hang indefinitely on subsequent operations.
+        let transcribe_result = catch_unwind(AssertUnwindSafe(
+            || -> Result<transcribe_rs::TranscriptionResult> {
+                match &mut engine {
+                    LoadedEngine::Parakeet(parakeet_engine) => {
+                        let params = ParakeetParams {
+                            timestamp_granularity: Some(TimestampGranularity::Segment),
+                            ..Default::default()
+                        };
+                        parakeet_engine
+                            .transcribe_with(audio, &params)
+                            .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e))
+                    }
+                }
+            },
+        ));
+
+        match transcribe_result {
+            Ok(inner_result) => {
+                // Success or normal error — put the engine back
+                self.lock_engine().check_in(engine, generation);
+                Ok(inner_result?.text)
+            }
+            Err(panic_payload) => {
+                // Engine panicked — do NOT put it back (it's in an unknown state).
+                // The engine is dropped here, effectively unloading it.
+                let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                error!(
+                    "Transcription engine panicked: {}. Model has been unloaded.",
+                    panic_msg
+                );
+
+                // Clear the model ID so it will be reloaded on next attempt
+                if self.lock_engine().discard(generation) {
+                    let mut current_model = self
+                        .current_model_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *current_model = None;
+                }
+
+                let _ = self.app_handle.emit(
+                    "model-state-changed",
+                    ModelStateEvent {
+                        event_type: "unloaded".to_string(),
+                        model_id: None,
+                        model_name: None,
+                        error: Some(format!("Engine panicked: {}", panic_msg)),
+                    },
+                );
+
+                Err(anyhow::anyhow!(
+                    "Transcription engine panicked: {}. The model has been unloaded and will reload on next attempt.",
+                    panic_msg
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::get_default_settings;
+
+    #[test]
+    fn checked_out_engine_still_counts_as_loaded() {
+        let mut slot = EngineSlot::new();
+        assert!(!slot.is_loaded());
+        slot.replace(Some("a"));
+
+        let (engine, generation) = slot.check_out().unwrap();
+        assert!(slot.is_loaded());
+        slot.check_in(engine, generation);
+        assert_eq!(slot.engine, Some("a"));
+    }
+
+    #[test]
+    fn unload_or_switch_during_inference_drops_the_stale_engine() {
+        let mut slot = EngineSlot::new();
+        slot.replace(Some("a"));
+        let (engine, generation) = slot.check_out().unwrap();
+        slot.replace(None);
+        assert!(!slot.is_loaded());
+        slot.check_in(engine, generation);
+        assert!(!slot.is_loaded());
+
+        slot.replace(Some("a"));
+        let (engine, generation) = slot.check_out().unwrap();
+        slot.replace(Some("b"));
+        slot.check_in(engine, generation);
+        assert_eq!(slot.engine, Some("b"));
+        assert!(!slot.discard(generation));
+        assert!(slot.is_loaded());
+    }
+
+    #[test]
+    fn filler_removal_works_without_post_processing() {
+        let mut settings = get_default_settings();
+        settings.post_process_enabled = false;
+        settings.app_language = "en".to_string();
+        let text = "um so uh this works";
+
+        assert_eq!(clean_transcript(text, &settings), "so this works");
+
+        settings.filler_removal_enabled = false;
+        assert_eq!(clean_transcript(text, &settings), text);
+    }
+
+    #[test]
+    fn filler_language_follows_the_spoken_language() {
+        let mut settings = get_default_settings();
+        settings.app_language = "en".to_string();
+        settings.selected_language = "pt".to_string();
+
+        // "um" is a real word in Portuguese.
+        assert_eq!(
+            clean_transcript("um gato bonito", &settings),
+            "um gato bonito"
+        );
+
+        settings.selected_language = "auto".to_string();
+        assert_eq!(clean_transcript("um gato bonito", &settings), "gato bonito");
     }
 }
 

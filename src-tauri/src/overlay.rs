@@ -1,6 +1,7 @@
 use crate::input;
 use crate::settings;
 use crate::settings::OverlayPosition;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -15,6 +16,8 @@ use tauri::WebviewUrl;
 #[cfg(target_os = "macos")]
 use tauri_nspanel::{tauri_panel, CollectionBehavior, PanelBuilder, PanelLevel};
 
+#[cfg(target_os = "linux")]
+use gtk::prelude::{GtkWindowExt, WidgetExt};
 #[cfg(target_os = "linux")]
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 #[cfg(target_os = "linux")]
@@ -32,6 +35,40 @@ tauri_panel! {
 
 const OVERLAY_WIDTH: f64 = 172.0;
 const OVERLAY_HEIGHT: f64 = 36.0;
+const LIVE_OVERLAY_WIDTH: f64 = 420.0;
+const LIVE_OVERLAY_HEIGHT: f64 = 120.0;
+
+/// Bumped on every show and hide, so the delayed part of a hide cannot close an
+/// overlay that was shown again in the meantime.
+static OVERLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayConfig {
+    live_dictation: bool,
+    position: &'static str,
+}
+
+fn overlay_size(live_dictation: bool) -> (f64, f64) {
+    if live_dictation {
+        (LIVE_OVERLAY_WIDTH, LIVE_OVERLAY_HEIGHT)
+    } else {
+        (OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    }
+}
+
+/// Where to show the overlay, or `None` to keep it hidden. Live dictation has
+/// to be visible, so it uses the bottom when the overlay is otherwise off.
+fn effective_overlay_position(
+    position: OverlayPosition,
+    live_dictation: bool,
+) -> Option<OverlayPosition> {
+    match position {
+        OverlayPosition::None if live_dictation => Some(OverlayPosition::Bottom),
+        OverlayPosition::None => None,
+        position => Some(position),
+    }
+}
 
 #[cfg(target_os = "macos")]
 const OVERLAY_TOP_OFFSET: f64 = 46.0;
@@ -194,7 +231,11 @@ fn is_mouse_within_monitor(
 /// We must use LogicalPosition (not PhysicalPosition) because Tauri/tao
 /// converts PhysicalPosition using the scale factor of the monitor the window
 /// is *currently* on, which is wrong when moving cross-monitor.
-fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
+fn calculate_overlay_position(
+    app_handle: &AppHandle,
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64)> {
     let monitor = get_monitor_with_cursor(app_handle)?;
     let scale = monitor.scale_factor();
     let monitor_x = monitor.position().x as f64 / scale;
@@ -204,11 +245,11 @@ fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
 
     let settings = settings::get_settings(app_handle);
 
-    let x = monitor_x + (monitor_width - OVERLAY_WIDTH) / 2.0;
+    let x = monitor_x + (monitor_width - width) / 2.0;
     let y = match settings.overlay_position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            monitor_y + monitor_height - OVERLAY_HEIGHT - OVERLAY_BOTTOM_OFFSET
+            monitor_y + monitor_height - height - OVERLAY_BOTTOM_OFFSET
         }
     };
 
@@ -222,7 +263,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     // for Layer Shell as we use anchors. On other platforms, we require a monitor.
     #[cfg(not(target_os = "linux"))]
     {
-        let position = calculate_overlay_position(app_handle);
+        let position = calculate_overlay_position(app_handle, OVERLAY_WIDTH, OVERLAY_HEIGHT);
         if position.is_none() {
             debug!("Failed to determine overlay position, not creating overlay window");
             return;
@@ -279,7 +320,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// Creates the recording overlay panel and keeps it hidden by default (macOS)
 #[cfg(target_os = "macos")]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
-    if let Some((x, y)) = calculate_overlay_position(app_handle) {
+    if let Some((x, y)) = calculate_overlay_position(app_handle, OVERLAY_WIDTH, OVERLAY_HEIGHT) {
         // PanelBuilder creates a Tauri window then converts it to NSPanel.
         // The window remains registered, so get_webview_window() still works.
         match PanelBuilder::<_, RecordingOverlayPanel>::new(app_handle, "recording_overlay")
@@ -316,13 +357,31 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // Check if overlay should be shown based on position setting
     let settings = settings::get_settings(app_handle);
-    if settings.overlay_position == OverlayPosition::None {
+    let live_dictation = settings.live_dictation_enabled;
+    let Some(position) = effective_overlay_position(settings.overlay_position, live_dictation)
+    else {
         return;
-    }
+    };
+
+    // Invalidate any pending delayed hide before showing.
+    OVERLAY_GENERATION.fetch_add(1, Ordering::SeqCst);
 
     update_overlay_position(app_handle);
 
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        let _ = app_handle.emit_to(
+            "recording_overlay",
+            "overlay-config",
+            OverlayConfig {
+                live_dictation,
+                position: if position == OverlayPosition::Top {
+                    "top"
+                } else {
+                    "bottom"
+                },
+            },
+        );
+
         let _ = overlay_window.show();
 
         // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
@@ -348,15 +407,36 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
-/// Updates the overlay window position based on current settings
+fn resize_overlay(overlay_window: &tauri::webview::WebviewWindow, width: f64, height: f64) {
+    let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+
+    // GTK ignores a plain resize of a non-resizable window, and layer shell
+    // sizes its surface from the size request.
+    #[cfg(target_os = "linux")]
+    {
+        let window_clone = overlay_window.clone();
+        let _ = overlay_window.run_on_main_thread(move || {
+            if let Ok(gtk_window) = window_clone.gtk_window() {
+                gtk_window.set_size_request(width as i32, height as i32);
+                gtk_window.resize(width as i32, height as i32);
+            }
+        });
+    }
+}
+
+/// Updates the overlay window size and position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        let (width, height) =
+            overlay_size(settings::get_settings(app_handle).live_dictation_enabled);
+        resize_overlay(&overlay_window, width, height);
+
         #[cfg(target_os = "linux")]
         {
             update_gtk_layer_shell_anchors(&overlay_window);
         }
 
-        if let Some((x, y)) = calculate_overlay_position(app_handle) {
+        if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
             let _ = overlay_window
                 .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
         }
@@ -368,13 +448,20 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        let generation = OVERLAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
         // Hide the window after a short delay to allow animation to complete
         let window_clone = overlay_window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = window_clone.hide();
+            // Check on the main thread so a newer show cannot slip in between.
+            let window = window_clone.clone();
+            let _ = window_clone.run_on_main_thread(move || {
+                if OVERLAY_GENERATION.load(Ordering::SeqCst) == generation {
+                    let _ = window.hide();
+                }
+            });
         });
     }
 }
@@ -386,5 +473,34 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &Vec<f32>) {
     // also emit to the recording overlay if it's open
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         let _ = overlay_window.emit("mic-level", levels);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_dictation_uses_a_larger_overlay() {
+        assert_eq!(overlay_size(false), (172.0, 36.0));
+        assert_eq!(overlay_size(true), (420.0, 120.0));
+    }
+
+    #[test]
+    fn live_dictation_shows_the_overlay_even_when_the_position_is_none() {
+        let position = effective_overlay_position;
+        assert_eq!(position(OverlayPosition::None, false), None);
+        assert_eq!(
+            position(OverlayPosition::None, true),
+            Some(OverlayPosition::Bottom)
+        );
+        assert_eq!(
+            position(OverlayPosition::Top, true),
+            Some(OverlayPosition::Top)
+        );
+        assert_eq!(
+            position(OverlayPosition::Bottom, false),
+            Some(OverlayPosition::Bottom)
+        );
     }
 }

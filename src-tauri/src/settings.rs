@@ -416,6 +416,16 @@ pub struct AppSettings {
     /// Off until the user turns it on and grants access.
     #[serde(default)]
     pub portal_paste_enabled: bool,
+    /// Show the transcript in the recording overlay while the user speaks.
+    #[serde(default)]
+    pub live_dictation_enabled: bool,
+    /// Remove filler words locally; independent of LLM post-processing.
+    #[serde(default = "default_filler_removal_enabled")]
+    pub filler_removal_enabled: bool,
+}
+
+fn default_filler_removal_enabled() -> bool {
+    true
 }
 
 fn default_model() -> String {
@@ -785,6 +795,8 @@ pub fn get_default_settings() -> AppSettings {
         ort_accelerator: OrtAcceleratorSetting::default(),
         extra_recording_buffer_ms: 0,
         portal_paste_enabled: false,
+        live_dictation_enabled: false,
+        filler_removal_enabled: default_filler_removal_enabled(),
     }
 }
 
@@ -927,6 +939,19 @@ mod tests {
         let settings = get_default_settings();
         assert!(!settings.auto_submit);
         assert_eq!(settings.auto_submit_key, AutoSubmitKey::Enter);
+    }
+
+    #[test]
+    fn live_dictation_settings_default_for_stored_settings_without_them() {
+        let mut stored = serde_json::to_value(get_default_settings()).unwrap();
+        let object = stored.as_object_mut().unwrap();
+        object.remove("live_dictation_enabled");
+        object.remove("filler_removal_enabled");
+
+        let settings: AppSettings = serde_json::from_value(stored).unwrap();
+
+        assert!(!settings.live_dictation_enabled);
+        assert!(settings.filler_removal_enabled);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod commands;
 mod desktop_integration;
 mod helpers;
 mod input;
+mod live_dictation;
 mod llm_client;
 mod managers;
 mod overlay;
@@ -166,6 +167,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(recording_manager.clone());
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
+    app_handle.manage(live_dictation::LiveDictationController::default());
     app_handle.manage(history_manager.clone());
 
     // Warm the selected model at startup so the first dictation does not race
@@ -377,6 +379,8 @@ pub fn run(cli_args: CliArgs) {
             shortcut::resume_binding,
             shortcut::change_mute_while_recording_setting,
             shortcut::change_append_trailing_space_setting,
+            shortcut::change_live_dictation_enabled_setting,
+            shortcut::change_filler_removal_enabled_setting,
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_app_language_setting,
             shortcut::change_update_checks_setting,
