@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 const SAMPLE_RATE: usize = 16_000;
@@ -20,9 +20,9 @@ const MIN_TOTAL_SAMPLES: usize = SAMPLE_RATE / 2;
 /// Nor again until a further quarter second has arrived.
 const MIN_NEW_SAMPLES: usize = SAMPLE_RATE / 4;
 /// Longer uncommitted audio than this is split, to keep each update fast.
-const MAX_WINDOW_SAMPLES: usize = 20 * SAMPLE_RATE;
+const MAX_WINDOW_SAMPLES: usize = 12 * SAMPLE_RATE;
 /// Roughly how much audio one commit takes off the front of the window.
-const COMMIT_SAMPLES: usize = 12 * SAMPLE_RATE;
+const COMMIT_SAMPLES: usize = 8 * SAMPLE_RATE;
 /// The commit boundary is the quietest frame this far around `COMMIT_SAMPLES`.
 const BOUNDARY_SEARCH_SAMPLES: usize = 2 * SAMPLE_RATE;
 const BOUNDARY_FRAME_SAMPLES: usize = SAMPLE_RATE * 30 / 1000;
@@ -240,10 +240,16 @@ impl LiveDictationController {
         // Not joined: `stop` must not wait for an inference in progress.
         thread::spawn(move || {
             let mut state = LiveDictationState::default();
-            while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(interval) {
+            // A slow machine rests at least as long as its last update took,
+            // so inference never runs back to back.
+            let mut last_duration = Duration::ZERO;
+            while let Err(RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(interval.max(last_duration))
+            {
                 let Some((window, total)) = snapshot(state.committed_sample_offset()) else {
                     continue;
                 };
+                let started = Instant::now();
                 let update = state.advance(&window, total, |audio| {
                     if controller.lock().is_running(session_id) {
                         transcribe(audio.to_vec())
@@ -251,6 +257,7 @@ impl LiveDictationController {
                         Ok(None)
                     }
                 });
+                last_duration = started.elapsed();
                 match update {
                     Ok(Some(text)) => {
                         let sessions = controller.lock();
@@ -325,7 +332,6 @@ mod tests {
     use super::*;
     use crate::managers::transcription::clean_transcript;
     use crate::settings::get_default_settings;
-    use std::time::Instant;
 
     const SECOND: usize = SAMPLE_RATE;
 

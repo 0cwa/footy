@@ -109,6 +109,19 @@ pub enum RecordingState {
     Recording { binding_id: String },
 }
 
+/// Run `request` only while `binding_id` owns the active recording. The state
+/// lock is held meanwhile, so the recording cannot change underneath it.
+fn while_recording<T>(
+    state: &Mutex<RecordingState>,
+    binding_id: &str,
+    request: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    match &*state.lock().unwrap() {
+        RecordingState::Recording { binding_id: active } if active == binding_id => request(),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum MicrophoneMode {
     AlwaysOn,
@@ -487,18 +500,13 @@ impl AudioRecordingManager {
     ) -> Option<(Vec<f32>, usize)> {
         // Both guards are dropped before waiting for the reply, so stopping or
         // cancelling is never blocked on the recorder thread.
-        let reply = {
-            let state = self.state.lock().unwrap();
-            match &*state {
-                RecordingState::Recording { binding_id: active } if active == binding_id => {}
-                _ => return None,
-            }
+        let reply = while_recording(&self.state, binding_id, || {
             self.recorder
                 .lock()
                 .unwrap()
                 .as_ref()?
-                .request_snapshot(from_sample)?
-        };
+                .request_snapshot(from_sample)
+        })?;
         reply.recv_timeout(Duration::from_secs(2)).ok()
     }
 
@@ -532,5 +540,25 @@ impl AudioRecordingManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gate of `snapshot_samples`, which needs a Tauri app to construct.
+    #[test]
+    fn snapshots_need_the_active_recording_of_the_same_binding() {
+        let state = Mutex::new(RecordingState::Idle);
+        let snapshot = |binding_id| while_recording(&state, binding_id, || Some(()));
+
+        assert_eq!(snapshot("transcribe"), None);
+
+        *state.lock().unwrap() = RecordingState::Recording {
+            binding_id: "transcribe".to_string(),
+        };
+        assert_eq!(snapshot("other"), None);
+        assert_eq!(snapshot("transcribe"), Some(()));
     }
 }

@@ -667,17 +667,18 @@ impl TranscriptionManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     *current_model = None;
-                }
+                    drop(current_model);
 
-                let _ = self.app_handle.emit(
-                    "model-state-changed",
-                    ModelStateEvent {
-                        event_type: "unloaded".to_string(),
-                        model_id: None,
-                        model_name: None,
-                        error: Some(format!("Engine panicked: {}", panic_msg)),
-                    },
-                );
+                    let _ = self.app_handle.emit(
+                        "model-state-changed",
+                        ModelStateEvent {
+                            event_type: "unloaded".to_string(),
+                            model_id: None,
+                            model_name: None,
+                            error: Some(format!("Engine panicked: {}", panic_msg)),
+                        },
+                    );
+                }
 
                 Err(anyhow::anyhow!(
                     "Transcription engine panicked: {}. The model has been unloaded and will reload on next attempt.",

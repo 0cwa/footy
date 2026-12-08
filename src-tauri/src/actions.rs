@@ -482,7 +482,8 @@ impl ShortcutAction for TranscribeAction {
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
-        // End live partials so the final transcription does not wait on them.
+        // Prevent new live partials from starting. One already in flight still
+        // finishes before the final transcription can acquire the engine lock.
         // `None` when this recording had no live dictation.
         let live_session = app.state::<LiveDictationController>().stop();
 

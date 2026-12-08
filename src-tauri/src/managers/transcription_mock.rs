@@ -47,10 +47,6 @@ impl TranscriptionManager {
 
     pub fn maybe_unload_immediately(&self, _context: &str) {}
 
-    pub fn transcribe_partial(&self, _audio: Vec<f32>) -> Result<Option<String>> {
-        Ok(None)
-    }
-
     pub fn load_model(&self, _model_id: &str) -> Result<()> {
         Ok(())
     }
