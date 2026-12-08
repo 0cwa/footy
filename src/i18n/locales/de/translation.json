@@ -295,6 +295,14 @@
         "add": "Hinzufügen",
         "remove": "{{word}} entfernen",
         "duplicate": "\"{{word}}\" existiert bereits"
+      },
+      "liveDictation": {
+        "label": "Live-Diktat",
+        "description": "Zeigt das Transkript beim Sprechen im Aufnahme-Overlay an. Das Overlay wird auch dann angezeigt, wenn seine Position auf „Keine“ steht."
+      },
+      "fillerRemoval": {
+        "label": "Füllwörter entfernen",
+        "description": "Entfernt Füllwörter wie „äh“ und „ähm“ sowie Stottern direkt auf diesem Gerät, ohne Nachbearbeitung."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transkribiere...",
-    "processing": "Verarbeite..."
+    "processing": "Verarbeite...",
+    "listening": "Höre zu..."
   }
 }

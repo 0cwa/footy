@@ -295,6 +295,14 @@
         "add": "Přidat",
         "remove": "Odebrat {{word}}",
         "duplicate": "\"{{word}}\" již existuje"
+      },
+      "liveDictation": {
+        "label": "Živý diktát",
+        "description": "Zobrazuje přepis v nahrávacím překryvu už během řeči. Překryv se zobrazí, i když je jeho pozice nastavena na Žádná."
+      },
+      "fillerRemoval": {
+        "label": "Odstraňovat výplňová slova",
+        "description": "Odstraní výplňová slova jako „ehm“ a zadrhávání přímo v tomto zařízení, bez následného zpracování."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Přepisuji...",
-    "processing": "Zpracovávám..."
+    "processing": "Zpracovávám...",
+    "listening": "Poslouchám..."
   }
 }

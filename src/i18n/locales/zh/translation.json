@@ -295,6 +295,14 @@
         "add": "添加",
         "remove": "删除 {{word}}",
         "duplicate": "\"{{word}}\" 已存在"
+      },
+      "liveDictation": {
+        "label": "实时听写",
+        "description": "说话时在录音浮层中显示转录内容。即使浮层位置设为“无”，浮层也会显示。"
+      },
+      "fillerRemoval": {
+        "label": "去除语气词",
+        "description": "在本机去除“hmm”等语气词和重复口吃，无需后期处理。"
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "正在转录...",
-    "processing": "处理中..."
+    "processing": "处理中...",
+    "listening": "正在聆听..."
   }
 }

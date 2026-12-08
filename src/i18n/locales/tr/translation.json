@@ -295,6 +295,14 @@
         "add": "Ekle",
         "remove": "{{word}} Kaldır",
         "duplicate": "\"{{word}}\" zaten mevcut"
+      },
+      "liveDictation": {
+        "label": "Canlı Yazdırma",
+        "description": "Siz konuşurken dökümü kayıt katmanında gösterir. Katman konumu Yok olsa bile gösterilir."
+      },
+      "fillerRemoval": {
+        "label": "Dolgu Sözcükleri Kaldır",
+        "description": "“Hmm” gibi dolgu sözcükleri ve takılmaları, son işlem olmadan bu cihazda kaldırır."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transkribe ediliyor...",
-    "processing": "İşleniyor..."
+    "processing": "İşleniyor...",
+    "listening": "Dinleniyor..."
   }
 }

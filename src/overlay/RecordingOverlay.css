@@ -48,7 +48,8 @@
   min-height: 4px;
 }
 
-.recording-overlay.fade-in {
+.recording-overlay.fade-in,
+.live-overlay.fade-in {
   opacity: 1;
 }
 
@@ -92,4 +93,56 @@
 
 .cancel-button:active {
   transform: scale(0.95);
+}
+
+/* Live dictation panel; matches the window size set in overlay.rs. */
+.live-overlay {
+  width: 420px;
+  height: 120px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: #000000cc;
+  border-radius: 18px;
+  opacity: 0;
+  transition: opacity 300ms ease-out;
+  box-sizing: border-box;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+/* At the top of the screen the controls sit above the transcript. */
+.live-overlay-top {
+  flex-direction: column-reverse;
+}
+
+/* Exactly three lines of text. */
+.live-transcript {
+  height: 60px;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.live-transcript p {
+  margin: 0;
+  text-align: start;
+}
+
+.live-committed {
+  color: #ffffff;
+}
+
+.live-tentative,
+.live-placeholder {
+  color: #ffffff8c;
+}
+
+.live-controls {
+  display: grid;
+  grid-template-columns: 24px 1fr 24px;
+  align-items: center;
+  height: 28px;
 }

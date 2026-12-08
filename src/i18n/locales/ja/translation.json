@@ -295,6 +295,14 @@
         "add": "追加",
         "remove": "{{word}}を削除",
         "duplicate": "「{{word}}」は既に存在します"
+      },
+      "liveDictation": {
+        "label": "ライブ音声入力",
+        "description": "話している間、録音オーバーレイに文字起こしを表示します。オーバーレイの位置が「なし」でも表示されます。"
+      },
+      "fillerRemoval": {
+        "label": "フィラーを除去",
+        "description": "「hmm」などのフィラーや言いよどみを、後処理を使わずにこの端末上で取り除きます。"
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "文字起こし中...",
-    "processing": "処理中..."
+    "processing": "処理中...",
+    "listening": "聞き取り中..."
   }
 }

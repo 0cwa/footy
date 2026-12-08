@@ -295,6 +295,14 @@
         "add": "Aggiungi",
         "remove": "Rimuovi {{word}}",
         "duplicate": "\"{{word}}\" esiste già"
+      },
+      "liveDictation": {
+        "label": "Dettatura dal vivo",
+        "description": "Mostra la trascrizione nella sovrimpressione di registrazione mentre parli. La sovrimpressione compare anche se la posizione è impostata su Nessuna."
+      },
+      "fillerRemoval": {
+        "label": "Rimuovi intercalari",
+        "description": "Rimuove intercalari come «ehm» e le balbuzie su questo dispositivo, senza post-elaborazione."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Trascrizione...",
-    "processing": "Elaborazione..."
+    "processing": "Elaborazione...",
+    "listening": "In ascolto..."
   }
 }

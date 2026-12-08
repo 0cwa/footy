@@ -295,6 +295,14 @@
         "add": "Agregar",
         "remove": "Eliminar {{word}}",
         "duplicate": "\"{{word}}\" ya existe"
+      },
+      "liveDictation": {
+        "label": "Dictado en vivo",
+        "description": "Muestra la transcripción en la superposición de grabación mientras hablas. La superposición se muestra aunque su posición sea Ninguna."
+      },
+      "fillerRemoval": {
+        "label": "Eliminar muletillas",
+        "description": "Elimina muletillas como «ehm» y los tartamudeos en este dispositivo, sin posprocesamiento."
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "Transcribiendo...",
-    "processing": "Procesando..."
+    "processing": "Procesando...",
+    "listening": "Escuchando..."
   }
 }

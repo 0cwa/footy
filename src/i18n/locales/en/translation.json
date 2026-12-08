@@ -296,6 +296,14 @@
         "add": "Add",
         "remove": "Remove {{word}}",
         "duplicate": "\"{{word}}\" already exists"
+      },
+      "liveDictation": {
+        "label": "Live Dictation",
+        "description": "Show the transcript in the recording overlay while you speak. The overlay is shown even if its position is set to None."
+      },
+      "fillerRemoval": {
+        "label": "Remove Filler Words",
+        "description": "Remove filler words such as \"um\" and \"uh\" and collapse stutters on this device, without post-processing."
       }
     },
     "postProcessing": {
@@ -618,6 +626,7 @@
   },
   "overlay": {
     "transcribing": "Transcribing...",
-    "processing": "Processing..."
+    "processing": "Processing...",
+    "listening": "Listening..."
   }
 }

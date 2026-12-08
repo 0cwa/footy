@@ -295,6 +295,14 @@
         "add": "新增",
         "remove": "刪除 {{word}}",
         "duplicate": "「{{word}}」已存在"
+      },
+      "liveDictation": {
+        "label": "即時聽寫",
+        "description": "說話時在錄音浮層中顯示轉錄內容。即使浮層位置設為「無」，浮層仍會顯示。"
+      },
+      "fillerRemoval": {
+        "label": "移除贅詞",
+        "description": "在本機移除「hmm」等贅詞與口吃重複，無需後製處理。"
       }
     },
     "postProcessing": {
@@ -544,6 +552,7 @@
   },
   "overlay": {
     "transcribing": "正在轉錄...",
-    "processing": "處理中..."
+    "processing": "處理中...",
+    "listening": "聆聽中..."
   }
 }

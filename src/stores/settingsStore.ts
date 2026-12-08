@@ -136,6 +136,10 @@ const settingUpdaters: {
     commands.changeMuteWhileRecordingSetting(value as boolean),
   append_trailing_space: (value) =>
     commands.changeAppendTrailingSpaceSetting(value as boolean),
+  live_dictation_enabled: (value) =>
+    commands.changeLiveDictationEnabledSetting(value as boolean),
+  filler_removal_enabled: (value) =>
+    commands.changeFillerRemovalEnabledSetting(value as boolean),
   log_level: (value) => commands.setLogLevel(value as any),
   app_language: (value) => commands.changeAppLanguageSetting(value as string),
   experimental_enabled: (value) =>
