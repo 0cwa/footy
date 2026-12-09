@@ -323,6 +323,29 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     utils::create_recording_overlay(app_handle);
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_native_titlebar(main_window: &tauri::WebviewWindow) {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+
+    let Ok(gtk_window) = main_window.gtk_window() else {
+        log::warn!("Failed to access GTK window for native titlebar setup");
+        return;
+    };
+
+    if gtk_window.is_realized() {
+        log::warn!("Main GTK window was already realized before clearing tao's custom titlebar");
+        return;
+    }
+
+    // tao 0.34 installs a custom Wayland HeaderBar wrapped in an EventBox with
+    // above_child=true, which can swallow titlebar button clicks and overrides
+    // the system's gtk-decoration-layout. Clearing it before realization lets
+    // GTK use its native system-themed titlebar (matching tao >= 0.37).
+    gtk_window.set_titlebar(gtk::Widget::NONE);
+    gtk_window.set_decorated(true);
+    gtk_window.set_title("Footy");
+}
+
 #[tauri::command]
 #[specta::specta]
 fn show_main_window_command(app: AppHandle) -> Result<(), String> {
@@ -541,9 +564,9 @@ pub fn run(cli_args: CliArgs) {
             let should_hide = settings.start_hidden || cli_args.start_hidden;
             let tray_available = settings.show_tray_icon && !cli_args.no_tray;
 
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             let initially_visible = false;
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let initially_visible = !should_hide || !tray_available;
 
             // Create main window programmatically so we can set data_directory
@@ -551,11 +574,7 @@ pub fn run(cli_args: CliArgs) {
             let mut win_builder =
                 tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
                     .title("Footy")
-                    // Linux/GTK can occasionally create the first visible surface with a
-                    // stale input region, making native titlebar buttons inert until a
-                    // manual resize. Build one pixel larger, then immediately settle to
-                    // the intended size below to force the initial configure event.
-                    .inner_size(681.0, 571.0)
+                    .inner_size(680.0, 570.0)
                     .min_inner_size(680.0, 570.0)
                     .resizable(true)
                     .maximizable(false)
@@ -565,6 +584,7 @@ pub fn run(cli_args: CliArgs) {
                 win_builder = win_builder.data_directory(data_dir.join("webview"));
             }
 
+            #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
             let main_window = win_builder.build()?;
 
             // GTK is initialised now; record which display backend it chose so
@@ -578,12 +598,7 @@ pub fn run(cli_args: CliArgs) {
             }
 
             #[cfg(target_os = "linux")]
-            {
-                let _ = main_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: 680.0,
-                    height: 570.0,
-                }));
-            }
+            configure_linux_native_titlebar(&main_window);
 
             let tauri_log_level: tauri_plugin_log::LogLevel = settings.log_level.into();
             let file_log_level: log::Level = tauri_log_level.into();
@@ -627,7 +642,9 @@ pub fn run(cli_args: CliArgs) {
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _res = window.hide();
+                if let Err(e) = window.hide() {
+                    log::error!("Failed to hide window on close request: {}", e);
+                }
 
                 #[cfg(target_os = "macos")]
                 {
