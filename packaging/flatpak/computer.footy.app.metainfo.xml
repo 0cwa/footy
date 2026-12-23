@@ -9,26 +9,29 @@
     <name>Footy contributors</name>
   </developer>
   <description>
-    <p>
-      Footy records from your microphone, transcribes the speech on your computer
-      and hands you the text. Silence is skipped, and past transcripts stay in the
-      app's history.
-    </p>
-    <p>
-      A speech model is downloaded on first use. Audio is transcribed locally.
-      Text is only sent to another service if you set up optional post-processing.
-    </p>
-    <p>
-      In the Flatpak, global shortcuts and automatic paste use your desktop's
-      permission prompts, and what is available depends on the desktop. Footy can
-      also be started and stopped with its command line options, which any desktop
-      shortcut editor can run.
-    </p>
+    <p>Footy records from your microphone, transcribes the speech on your computer and hands you the text.</p>
+    <ul>
+      <li>Hold a shortcut to talk, or start and stop with a command</li>
+      <li>Paste the text into the app you were using</li>
+      <li>Search and replay past transcripts</li>
+      <li>Skip silence automatically</li>
+    </ul>
+    <p>A speech model is downloaded on first use. Audio is transcribed locally. Text is only sent to another service if you set up optional post-processing.</p>
   </description>
   <launchable type="desktop-id">computer.footy.app.desktop</launchable>
   <url type="homepage">https://github.com/Kybernetria/footy</url>
   <url type="bugtracker">https://github.com/Kybernetria/footy/issues</url>
   <url type="vcs-browser">https://github.com/Kybernetria/footy</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Read and replay past dictations</caption>
+      <image>https://0cwa.github.io/flatpaks/screenshots/computer.footy.app/history.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choose a speech model</caption>
+      <image>https://0cwa.github.io/flatpaks/screenshots/computer.footy.app/models.png</image>
+    </screenshot>
+  </screenshots>
   <provides>
     <binary>footy</binary>
   </provides>
